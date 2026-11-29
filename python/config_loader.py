@@ -35,8 +35,13 @@ def apply_camera_transforms(frame, cfg: Dict[str, Any]):
         frame = cv2.flip(frame, 1)
     roi = cam_cfg.get("roi", [0, 0, 0, 0])
     if len(roi) == 4 and roi[2] > 0 and roi[3] > 0:
+        fh, fw = frame.shape[:2]
         x, y, w, h = [int(v) for v in roi]
-        frame = frame[y : y + h, x : x + w]
+        if 0 <= x < fw and 0 <= y < fh:
+            x2 = min(fw, x + w)
+            y2 = min(fh, y + h)
+            if x2 - x >= 32 and y2 - y >= 32:
+                frame = frame[y:y2, x:x2]
     return frame
 
 

@@ -54,7 +54,8 @@ pip install -r requirements.txt
 
 ## 四、 飛完立刻出報告圖 & 調參數
 
-- 每次飛行紀錄都會存在本機 `logs/<時間>_<模式>_<sim|live>/`（不會推上 Git）。
+- 每次飛行紀錄都會存在本機 `logs/<時間>_<模式>_<sim|live>/`（已被 `.gitignore` 排除，不會推上 Git）。
+- 若要同步各關卡最新實飛影片與數據給組員，執行 `run_final.bat` 的 **`17`**（或 `python python/collect_latest_exp.py`）會自動抓取最新三關實飛資料到 **[`latest_exp/`](latest_exp/MANIFEST.md)** 供 `git push`；簡報預覽為 **[`Preview_Presentation.pptx`](Preview_Presentation.pptx)**。
 - 在 `run_final.bat` 按：
   - **`14`**：自動抓最新一筆紀錄算出 $t_r, t_s, M_p, e_{ss}, \text{RMSE}$ 並匯出 **4 張 300 DPI 報告圖**到 `logs/.../plots/`。
   - **`15`**：用實飛資料反推真實受控體模型（SysID）並產出重調後 PIDF（選 `y` 可直接寫回 `config.yaml`）。

@@ -242,9 +242,9 @@ legend('RC a (Roll / X)', 'RC c (Throttle / Z)', 'Location', 'best');
 
 subplot(2, 1, 2);
 stairs(t, phase_id, 'k-', 'LineWidth', 2);
-yticks(0:5);
-yticklabels({'WAIT', 'TAKEOFF', 'TRACKING', 'LASER', 'LAND\_ALIGN', 'LANDED'});
-ylim([-0.5 5.5]); grid on;
+yticks(0:6);
+yticklabels({'WAIT', 'TAKEOFF', 'TRACKING', 'LASER', 'LAND\_ALIGN', 'LANDED', 'GO\_START'});
+ylim([-0.5 6.5]); grid on;
 xlabel('Time (s)'); ylabel('Mission Phase');
 title('Mission State Machine Timeline');
 exportgraphics(fig4, fullfile(outPlotDir, '04_Control_Commands_RC.png'), 'Resolution', dpi);

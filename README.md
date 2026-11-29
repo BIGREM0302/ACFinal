@@ -43,6 +43,7 @@
 | **`10`** | 預覽 | 實機 USB 鏡頭乾跑預覽（不連飛機，專看 ROI / 青線 / 陰影） |
 | **`11`～`13`** | 校正 | **`11`** 框 `camera.roi`｜**`12`** 校 `camera.px2cm`｜**`13`** 校 HSV（預設皆實機 `camera`，輸 `p` 可照片練習） |
 | **`14`～`16`** | MATLAB | **`14`** 出 4 張報告圖與指標｜**`15`** 實飛 SysID 重調 PID｜**`16`** 飛前 Lab1/Lab3 理論驗證 |
+| **`17`** | 整理交接 | 將三關最新實飛影片與數據複製到 [`latest_exp/`](latest_exp/MANIFEST.md)（推 Git 用） |
 
 ---
 
@@ -91,6 +92,7 @@
 | **`14`** | `matlab -batch "addpath('matlab'); run('matlab/analyze_flight.m');"` | **飛行後數據分析 + 報告出圖**：自動計算 $t_r, t_s, M_p, e_{ss}, \text{RMSE}$ 並匯出 4 張 300 DPI 圖 | `logs/` 最新一筆 `data.mat`、`bg.jpg`、`config.yaml` | 於該筆資料夾 `plots/` 產出 `01_Trajectory_Overlay.png`、`02_Path_Comparison_2D_cm.png`、`03_TimeDomain_Response_and_Specs.png`、`04_Control_Commands_RC.png`、`metrics_summary.txt`、`metrics_summary.mat` |
 | **`15`** | `matlab -batch "addpath('matlab'); autoUpdateConfig=<true/false>; run('matlab/sysid_and_retune.m');"` | **實飛系統鑑別 + PIDF 重調**：用實飛 `rc` 與位置數據執行 `tfest` 估測真實模型 $G_v(s)$ 並重算 PIDF | `logs/` 最新一筆 `data.mat`、`config.yaml` | 同上 `plots/05_SysID_and_Retune.png`、該資料夾 `sysid_models.mat`；選 `y` 時自動寫回 `config.yaml` 的 `controller.track_pid` |
 | **`16`** | `matlab -batch "addpath('matlab'); run('matlab/sync_pid_from_lab3.m'); run('matlab/verify_controller_sim.m');"` | **飛前控制理論驗證**：對照 Lab 3 控制器與 `config.yaml`，跑 Step / Bode / 2D 圓模擬與規格計算 | `../Lab3/Lab3_workspace.mat`、`config.yaml` | 終端機列印 Lab 1/Lab 3 對照與時域指標，於 `logs/` 產出 `preflight_controller_sim.png` |
+| **`17`** | `python\collect_latest_exp.py` | **備份最新三關實驗資料**：自動從 `logs/` 挑選三種場景最新完整 `_live` 紀錄 | `logs/` 最新 `theme1_circle`、`theme1_square`、`theme2_race` `_live` | 同步至 [`latest_exp/`](latest_exp/MANIFEST.md) 並產生摘要表（可直接納入 Git 推上遠端） |
 
 <details>
 <summary>展開查看專案原始碼檔案分工（Python 即時控制＋MATLAB 分析模組）</summary>

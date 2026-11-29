@@ -129,11 +129,14 @@ def render_hud(
         else "NOT DETECTED"
     )
     spd_cm = float(np.hypot(det.velocity_px_s[0], det.velocity_px_s[1]) * px2cm)
+    dw = step_out.get("depth_w_px")
+    dref = step_out.get("depth_ref_w_px")
+    depth_str = f"{dw:4.1f}/{dref:4.1f}px" if (dw is not None and dref is not None) else "--/-- px"
     lines = [
         f"Drone Pos : {pos_str}",
         f"Speed     : {spd_cm:5.1f} cm/s  | Bat: {drone_state.get('bat', '--')}%  H: {drone_state.get('h', '--')}cm",
         f"Error X/Z : ex={step_out['err_x_cm']:+6.2f} cm   ez={step_out['err_z_cm']:+6.2f} cm",
-        f"Path Err  : {step_out['err_radial_cm']:6.2f} cm",
+        f"Path Err  : {step_out['err_radial_cm']:6.2f} cm  | Depth W: {depth_str}",
     ]
     for i, txt in enumerate(lines):
         cv2.putText(right, txt, (14, y0 + i * 26), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (235, 235, 235), 1)

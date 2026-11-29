@@ -56,9 +56,10 @@ drone:
   axis_mapping:
     x_channel: "roll"           # "roll" (a) 或 "pitch" (b)
     x_sign: 1                   # +1 或 -1 (若發現左右飛反方向，改這個符號！)
+    y_sign: 1                   # 前後深度維持極性：機頭朝牆時 +1 (機身變大=靠鏡頭 -> pitch +b 往牆推回)
     z_channel: "throttle"       # "throttle" (c)
     z_sign: -1                  # 影像座標向下為正，無人機向上為正，通常為 -1
-    hold_pitch: 0               # 前後微調補償 (-20~20)，避免無人機貼牆或遠離牆面
+    hold_pitch: 0               # 固定前後微調偏置 (-20~20)，會與 depth_hold 疊加
     hold_yaw: 0                 # 偏航微調補償 (-20~20)
 
   # RC 輸出限幅與抗靜摩擦 (Tello rc 範圍 -100 ~ +100)
@@ -82,10 +83,10 @@ camera:
   # 圓形直徑 150 cm / 畫面中圓形直徑像素數 = px2cm
   # 例如 720p 畫面中 150 cm 圓約佔 500 px -> 150 / 500 = 0.30 cm/px
   # 可執行 python python/calibrate_scale.py 點兩點自動校正並更新此值！
-  px2cm: 0.48385
+  px2cm: 0.44261
   # 感興趣區域 ROI [x, y, w, h]，設為 [0, 0, 0, 0] 表示使用全畫面
   # 強烈建議框出地圖牆面範圍，避免旁邊走動的人被 GMM 當成無人機！
-  roi: [526, 4, 527, 716]
+  roi: [376, 3, 549, 717]
 
 # ==============================================================================
 # 3. 無人機影像追蹤參數 [實飛必調 — 陰影剔除/靜止防消失/反光片] (Lab 2 v9)
@@ -95,23 +96,25 @@ vision_drone:
   #   "hybrid"  : GMM 背景相減 + 靜態背景差分 + 可選色彩標記輔助 (最推薦！懸停也不會消失)
   #   "gmm"     : 純 Lab 2 v9 GMM 動態背景模型
   #   "bg_diff" : 純靜態背景相減 (抗懸停消失最佳，但環境光不能劇烈變化)
-  method: "hybrid"
+  method: "bg_diff"
 
   bg_learn_frames: 25           # 起飛前學習乾淨背景的幀數
-  blur_sigma: 2.0               # 高斯模糊 sigma (Lab2 v9: 2.0)
-  shadow_thresh: 175            # 白牆陰影剔除亮度門檻 (0~255)，若牆面很亮可調 160~200，0=關閉
+  blur_sigma: 1.5               # 高斯模糊 sigma (1.5 保持遠處小機身銳利)
+  shadow_thresh: 150            # 白牆陰影絕對亮度上限 (0~255)，高於此亮度視為牆面反光/淺影
+  shadow_ratio_max: 0.70        # 光度陰影比值上限 (gray/bg > 0.70 且不夠暗則視為白牆陰影剔除)
+  shadow_dark_floor: 95         # 絕對深色保護門檻：亮度 <= 95 一律保留 (避免飛過紅線時被誤刪)
   suppress_brighter_hole: true  # 起飛後只追比乾淨背景暗的實體機身，過濾無人機離開地板留下的亮色破洞殘影
   gmm_history: 400              # GMM 記憶長度 (越大越不容易把懸停無人機學進背景)
   gmm_var_threshold: 22.0       # GMM 前景變異數門檻
   gmm_learning_rate: 0.002      # 起飛後 GMM 學習率 (調小以防止懸停時無人機融入背景)
-  static_diff_thresh: 20        # 靜態背景差門檻 (0~255，降為 20 避免飛機壓過紅線時變小遺失)
+  static_diff_thresh: 18        # 靜態背景差門檻 (0~255)
 
-  # 形態學濾波 (Lab2 v9 三明治形態學)
-  pre_min_area_px: 30           # 閉運算前去除極小噪點
-  morph_close_radius: 10        # 閉運算圓盤半徑 (連接無人機機身與槳葉)
-  min_area_px: 150              # 連續追蹤最小面積
-  init_min_area_px: 280         # 起飛點火門檻面積
-  max_area_px: 35000            # 過大面積排除 (防止整個人走過去被鎖定)
+  # 形態學濾波 (Lab2 v9 三明治形態學 — 縮小閉運算半徑避免把機身與牆面陰影黏在一起)
+  pre_min_area_px: 15           # 閉運算前去除極小噪點
+  morph_close_radius: 4         # 閉運算圓盤半徑 (9x9 足以連起機身與槳葉，不會橋接遠處陰影)
+  min_area_px: 60               # 連續追蹤最小面積
+  init_min_area_px: 110         # 起飛點火門檻面積
+  max_area_px: 15000            # 過大面積排除 (防止整個人走過去被鎖定)
 
   # Kalman 濾波器 (零相位延遲速度前饋)
   kalman:
@@ -245,7 +248,24 @@ controller:
       integral_limit: 100.0
       error_deadband_cm: 1.5
 
-  # --- (C) 降落前對位收斂參數 ---
+  # --- (C) 起飛後自動歸位到真正起點 (START) 再開始循跡 ---
+  go_to_start:
+    enabled: true               # true = 起飛懸停後先飛回 waypoints[0] (START)，對準才開始繞行
+    kp_scale: 0.85              # 歸位時限幅比例，讓下降/橫移平穩不暴衝
+    tolerance_cm: 12.0          # 距離起點小於此半徑並穩定 hold_time_s 即進入 TRACKING
+    hold_time_s: 0.5
+    max_time_s: 8.0             # 最長等待歸位秒數 (超時即開始循跡避免耗電)
+
+  # --- (D) 前後深度平面維持 (利用乾淨 bbox 寬度變化回授控制 Pitch b 軸) ---
+  depth_hold:
+    enabled: true               # true = 自動維持在起飛懸停時的前後平面，防止靠牆或貼鏡頭
+    ref_width_px: 0.0           # 0.0 = 起飛懸停期自動鎖定機身寬度中位數；亦可手動指定像素寬度
+    kp: 45.0                    # 比例增益：RC_b = kp * ((w_ema - w_ref) / w_ref)
+    deadband_ratio: 0.08        # ±8% 寬度變化內不輸出 pitch (免得微晃一直前後抽動)
+    max_rc: 10                  # 前後微調最大 RC 限幅 (建議 8~12，溫和拉回不干擾 X/Z 循跡)
+    width_ema_alpha: 0.12       # 機身寬度低通濾波係數 (越小越平滑抗雜訊)
+
+  # --- (E) 降落前對位收斂參數 ---
   landing_align:
     kp_scale: 0.8
     tolerance_cm: 10.0          # 對準目標誤差小於此值持續 hold_time_s 即執行降落

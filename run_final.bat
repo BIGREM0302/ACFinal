@@ -32,11 +32,12 @@ echo  [POST-FLIGHT MATLAB ANALYSIS and TUNING - Headless]
 echo   14. MATLAB Analyze Latest Flight + Export 300 DPI Plots (analyze_flight.m)
 echo   15. MATLAB Real-Flight SysID + PIDF Re-Tune (sysid_and_retune.m)
 echo   16. MATLAB Pre-Flight Lab1/Lab3 Verification (sync + verify_controller_sim)
+echo   17. Collect Latest 3-Mode Logs to latest_exp\ (for Git Push)
 echo.
 echo    0. Exit
 echo ========================================================================
 set "choice="
-set /p "choice=Select option (0-16, Enter = 4): "
+set /p "choice=Select option (0-17, Enter = 4): "
 if "%choice%"=="" set "choice=4"
 
 if "%choice%"=="0" goto :eof
@@ -56,6 +57,7 @@ if "%choice%"=="13" goto :opt13
 if "%choice%"=="14" goto :opt14
 if "%choice%"=="15" goto :opt15
 if "%choice%"=="16" goto :opt16
+if "%choice%"=="17" goto :opt17
 goto :menu
 
 :opt1
@@ -162,6 +164,10 @@ goto :after_cmd
 
 :opt16
 matlab -batch "addpath('matlab'); run('matlab/sync_pid_from_lab3.m'); run('matlab/verify_controller_sim.m');"
+goto :after_cmd
+
+:opt17
+"%PY_EXE%" python\collect_latest_exp.py
 goto :after_cmd
 
 :after_cmd

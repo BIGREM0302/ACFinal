@@ -10,10 +10,11 @@ import numpy as np
 class DroneDetection:
     found: bool
     centroid_px: Optional[Tuple[float, float]]
-    bbox_px: Optional[Tuple[float, float, float, float]]  # x, y, w, h
+    bbox_px: Optional[Tuple[float, float, float, float]]  # x, y, w, h (smoothed)
     velocity_px_s: Tuple[float, float]
     mask: np.ndarray
     coasting: bool = False
+    raw_wh_px: Optional[Tuple[float, float]] = None       # unsmoothed tight w, h for depth hold
 
 
 class DroneVisionTracker:
@@ -22,17 +23,19 @@ class DroneVisionTracker:
     def __init__(self, cfg: Dict[str, Any]):
         vcfg = cfg["vision_drone"]
         self.method = str(vcfg.get("method", "hybrid")).lower()
-        self.blur_sigma = float(vcfg.get("blur_sigma", 2.0))
-        self.shadow_thresh = int(vcfg.get("shadow_thresh", 175))
+        self.blur_sigma = float(vcfg.get("blur_sigma", 1.5))
+        self.shadow_thresh = int(vcfg.get("shadow_thresh", 150))
+        self.shadow_ratio_max = float(vcfg.get("shadow_ratio_max", 0.72))
+        self.shadow_dark_floor = int(vcfg.get("shadow_dark_floor", 105))
         self.suppress_brighter_hole = bool(vcfg.get("suppress_brighter_hole", True))
         self.gmm_lr = float(vcfg.get("gmm_learning_rate", 0.002))
-        self.static_diff_thresh = int(vcfg.get("static_diff_thresh", 20))
+        self.static_diff_thresh = int(vcfg.get("static_diff_thresh", 18))
 
-        self.pre_min_area = int(vcfg.get("pre_min_area_px", 40))
-        self.close_radius = int(vcfg.get("morph_close_radius", 10))
-        self.min_area = int(vcfg.get("min_area_px", 250))
-        self.init_min_area = int(vcfg.get("init_min_area_px", 450))
-        self.max_area = int(vcfg.get("max_area_px", 35000))
+        self.pre_min_area = int(vcfg.get("pre_min_area_px", 15))
+        self.close_radius = int(vcfg.get("morph_close_radius", 4))
+        self.min_area = int(vcfg.get("min_area_px", 60))
+        self.init_min_area = int(vcfg.get("init_min_area_px", 110))
+        self.max_area = int(vcfg.get("max_area_px", 15000))
 
         self.max_jump_px = float(vcfg.get("max_jump_px", 160.0))
         self.max_coast_frames = int(vcfg.get("max_coast_frames", 8))
@@ -56,7 +59,9 @@ class DroneVisionTracker:
             detectShadows=False,
         )
         self.clean_bg_gray: Optional[np.ndarray] = None
+        self.clean_bg_raw: Optional[np.ndarray] = None
         self._bg_acc: List[np.ndarray] = []
+        self._bg_raw_acc: List[np.ndarray] = []
 
         ksize = 2 * self.close_radius + 1
         self.close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
@@ -87,8 +92,11 @@ class DroneVisionTracker:
         smooth = cv2.GaussianBlur(frame_bgr, (k, k), self.blur_sigma)
         self.bg_sub.apply(smooth, learningRate=0.2)
         gray = cv2.cvtColor(smooth, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gray_raw = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         self._bg_acc.append(gray)
+        self._bg_raw_acc.append(gray_raw)
         self.clean_bg_gray = np.median(np.stack(self._bg_acc, axis=0), axis=0).astype(np.uint8)
+        self.clean_bg_raw = np.median(np.stack(self._bg_raw_acc, axis=0), axis=0).astype(np.uint8)
 
     @staticmethod
     def _filter_area(mask: np.ndarray, min_area: int, max_area: int = 10**9) -> np.ndarray:
@@ -129,9 +137,12 @@ class DroneVisionTracker:
         else:  # hybrid
             bw = cv2.bitwise_or(bw_gmm, bw_diff)
 
-        # Lab 2 v9 white-wall shadow elimination + takeoff brighter-hole ghost removal
+        # Lab 2 v9 white-wall shadow elimination + photometric shadow ratio + takeoff brighter-hole removal
         if self.shadow_thresh > 0:
             bw[gray_raw > self.shadow_thresh] = 0
+        if self.shadow_ratio_max > 0 and self.clean_bg_raw is not None:
+            ratio = gray_raw.astype(np.float32) / np.maximum(1.0, self.clean_bg_raw.astype(np.float32))
+            bw[(gray_raw > self.shadow_dark_floor) & (ratio > self.shadow_ratio_max)] = 0
         if self.suppress_brighter_hole and self.clean_bg_gray is not None:
             # Drone body is dark; a region becoming noticeably brighter than clean_bg_gray
             # is the exposed floor/wall where the drone sat before takeoff.
@@ -168,6 +179,7 @@ class DroneVisionTracker:
 
         curr_px: Optional[Tuple[float, float]] = None
         curr_bbox: Optional[Tuple[float, float, float, float]] = None
+        curr_raw_wh: Optional[Tuple[float, float]] = None
         coasting = False
 
         if not self.is_tracking:
@@ -179,6 +191,7 @@ class DroneVisionTracker:
                 self.smooth_px = raw_px.copy()
                 self.smooth_wh = raw_wh.copy()
                 self.smooth_vel = np.zeros(2, dtype=np.float64)
+                curr_raw_wh = (float(raw_wh[0]), float(raw_wh[1]))
                 self.is_tracking = True
                 self.coast_count = 0
         else:
@@ -210,6 +223,7 @@ class DroneVisionTracker:
                     self.smooth_px = dyn_alpha * kf_px + (1.0 - dyn_alpha) * self.smooth_px
                     self.smooth_wh = self.alpha_size * raw_wh + (1.0 - self.alpha_size) * self.smooth_wh
                     self.smooth_vel = self.x_kf[2:4, 0].copy()
+                    curr_raw_wh = (float(raw_wh[0]), float(raw_wh[1]))
                     matched = True
                     self.coast_count = 0
 
@@ -238,4 +252,5 @@ class DroneVisionTracker:
             velocity_px_s=(float(self.smooth_vel[0]), float(self.smooth_vel[1])),
             mask=bw,
             coasting=coasting,
+            raw_wh_px=curr_raw_wh,
         )

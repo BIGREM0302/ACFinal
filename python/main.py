@@ -85,8 +85,13 @@ class ThreadedCamera:
 
 def _apply_roi(frame: np.ndarray, roi: List[int]) -> np.ndarray:
     if len(roi) == 4 and roi[2] > 0 and roi[3] > 0:
+        fh, fw = frame.shape[:2]
         x, y, w, h = [int(v) for v in roi]
-        return frame[y : y + h, x : x + w]
+        if 0 <= x < fw and 0 <= y < fh:
+            x2 = min(fw, x + w)
+            y2 = min(fh, y + h)
+            if x2 - x >= 32 and y2 - y >= 32:
+                return frame[y:y2, x:x2]
     return frame
 
 
@@ -221,7 +226,6 @@ def main() -> None:
             frm = static_photo_frame.copy()
             if flip_h:
                 frm = cv2.flip(frm, 1)
-            frm = _apply_roi(frm, roi)
             return True, frm
         if threaded_cam is not None:
             ret, frm = threaded_cam.read()
@@ -361,8 +365,9 @@ def main() -> None:
                 else None
             )
 
-            # Control step
-            step_out = mission.step(dt, det.centroid_px, laser_px)
+            # Control step (pass unsmoothed clean bbox size for depth-plane hold)
+            raw_wh = det.raw_wh_px if (det.found and not det.coasting) else None
+            step_out = mission.step(dt, det.centroid_px, laser_px, raw_wh_px=raw_wh)
             rc = step_out["rc"]
 
             if driver.is_flying and mission.phase not in (MissionPhase.WAIT_START, MissionPhase.LANDED):
@@ -430,6 +435,9 @@ def main() -> None:
                         "rc_b": rc[1],
                         "rc_c": rc[2],
                         "rc_d": rc[3],
+                        "bbox_w_px": det.bbox_px[2] if det.bbox_px else math.nan,
+                        "bbox_h_px": det.bbox_px[3] if det.bbox_px else math.nan,
+                        "depth_ref_w_px": step_out["depth_ref_w_px"] if step_out.get("depth_ref_w_px") else math.nan,
                         "bat": drone_state.get("bat", 0),
                         "h_cm": drone_state.get("h", 0),
                     }

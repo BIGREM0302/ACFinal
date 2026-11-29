@@ -1,7 +1,8 @@
 """Mission state machine and lookahead path-following logic for Final Project."""
 
 from enum import IntEnum
-from typing import Dict, Any, Optional, Tuple
+import math
+from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
 from pid_controller import PIDFController, PIDFParams
@@ -15,11 +16,13 @@ class MissionPhase(IntEnum):
     LASER_GUIDANCE = 3
     LAND_ALIGN = 4
     LANDED = 5
+    GO_TO_START = 6
 
 
 PHASE_NAMES = {
     MissionPhase.WAIT_START: "WAIT_START",
     MissionPhase.TAKEOFF_HOVER: "TAKEOFF_HOVER",
+    MissionPhase.GO_TO_START: "GO_TO_START",
     MissionPhase.TRACKING: "TRACKING",
     MissionPhase.LASER_GUIDANCE: "LASER_GUIDANCE",
     MissionPhase.LAND_ALIGN: "LAND_ALIGN",
@@ -54,6 +57,21 @@ class MissionManager:
         self.pid_laser_x = PIDFController(PIDFParams.from_dict(ccfg["laser_pid"]["x"]))
         self.pid_laser_z = PIDFController(PIDFParams.from_dict(ccfg["laser_pid"]["z"]))
 
+        gcfg = ccfg.get("go_to_start", {})
+        self.goto_start_enabled = bool(gcfg.get("enabled", True))
+        self.goto_start_kp_scale = float(gcfg.get("kp_scale", 0.85))
+        self.goto_start_tol_cm = float(gcfg.get("tolerance_cm", 12.0))
+        self.goto_start_hold_s = float(gcfg.get("hold_time_s", 0.5))
+        self.goto_start_max_s = float(gcfg.get("max_time_s", 8.0))
+
+        dhcfg = ccfg.get("depth_hold", {})
+        self.depth_enabled = bool(dhcfg.get("enabled", True))
+        self.depth_ref_manual = float(dhcfg.get("ref_width_px", 0.0))
+        self.depth_kp = float(dhcfg.get("kp", 45.0))
+        self.depth_deadband = float(dhcfg.get("deadband_ratio", 0.08))
+        self.depth_max_rc = float(dhcfg.get("max_rc", 10.0))
+        self.depth_ema_alpha = float(dhcfg.get("width_ema_alpha", 0.12))
+
         lcfg = ccfg["landing_align"]
         self.align_kp_scale = float(lcfg.get("kp_scale", 0.8))
         self.align_tol_cm = float(lcfg.get("tolerance_cm", 10.0))
@@ -69,7 +87,11 @@ class MissionManager:
         self.phase_elapsed_s = 0.0
         self.wp_idx = 0
         self.progress_steps = 0
+        self.start_hold_accum_s = 0.0
         self.align_hold_accum_s = 0.0
+        self.depth_ref_samples: List[float] = []
+        self.depth_ref_w_px: Optional[float] = self.depth_ref_manual if self.depth_ref_manual > 0 else None
+        self.depth_w_ema: Optional[float] = None
         self.last_laser_seen_age_s = 999.0
         self.last_laser_px: Optional[Tuple[float, float]] = None
         self.laser_lost_hover_s = float(cfg["vision_laser"].get("lost_hover_s", 0.6))
@@ -82,7 +104,11 @@ class MissionManager:
         self.phase_elapsed_s = 0.0
         self.wp_idx = 0
         self.progress_steps = 0
+        self.start_hold_accum_s = 0.0
         self.align_hold_accum_s = 0.0
+        self.depth_ref_samples = []
+        self.depth_ref_w_px = self.depth_ref_manual if self.depth_ref_manual > 0 else None
+        self.depth_w_ema = None
         self.pid_track_x.reset()
         self.pid_track_z.reset()
         self.pid_laser_x.reset()
@@ -91,8 +117,20 @@ class MissionManager:
     def force_next_phase(self) -> None:
         """Manual operator override (e.g., Spacebar) to advance phase."""
         if self.phase == MissionPhase.TAKEOFF_HOVER:
+            self._lock_depth_ref_if_ready()
+            self.phase = MissionPhase.GO_TO_START if self.goto_start_enabled else MissionPhase.TRACKING
+            self.phase_elapsed_s = 0.0
+            self.start_hold_accum_s = 0.0
+            self.wp_idx = 0
+            self.progress_steps = 0
+        elif self.phase == MissionPhase.GO_TO_START:
+            self._lock_depth_ref_if_ready()
             self.phase = MissionPhase.TRACKING
             self.phase_elapsed_s = 0.0
+            self.wp_idx = 0
+            self.progress_steps = 0
+            self.pid_track_x.reset()
+            self.pid_track_z.reset()
         elif self.phase == MissionPhase.TRACKING:
             if self.mode == "theme2_race":
                 self.phase = MissionPhase.LASER_GUIDANCE
@@ -110,14 +148,44 @@ class MissionManager:
         self.phase = MissionPhase.LANDED
         self.phase_elapsed_s = 0.0
 
-    def _map_xz_to_rc(self, u_x: float, u_z: float) -> Tuple[int, int, int, int]:
-        """Map controller outputs (u_x in image right, u_z in image down) to Tello (a, b, c, d)."""
+    def _update_depth_observation(self, raw_wh_px: Optional[Tuple[float, float]], collect_ref: bool) -> None:
+        """Update smoothed drone bbox width and optionally collect takeoff-plane reference samples."""
+        if raw_wh_px is None:
+            return
+        w, h = float(raw_wh_px[0]), float(raw_wh_px[1])
+        # Reject abnormal/corrupted aspect ratios (e.g., transient shadow tail)
+        if not (12.0 <= w <= 120.0 and h <= max(20.0, 1.35 * w)):
+            return
+        if self.depth_w_ema is None:
+            self.depth_w_ema = w
+        else:
+            self.depth_w_ema = self.depth_ema_alpha * w + (1.0 - self.depth_ema_alpha) * self.depth_w_ema
+        if collect_ref and self.depth_ref_w_px is None:
+            self.depth_ref_samples.append(w)
+
+    def _lock_depth_ref_if_ready(self) -> None:
+        if self.depth_ref_w_px is None and len(self.depth_ref_samples) >= 5:
+            self.depth_ref_w_px = float(np.median(self.depth_ref_samples))
+
+    def _compute_depth_u_y(self) -> float:
+        """Compute gentle pitch RC correction from apparent bbox width ratio (positive = move toward wall)."""
+        if not self.depth_enabled or self.depth_ref_w_px is None or self.depth_w_ema is None:
+            return 0.0
+        err_ratio = (self.depth_w_ema - self.depth_ref_w_px) / max(1.0, self.depth_ref_w_px)
+        if abs(err_ratio) <= self.depth_deadband:
+            return 0.0
+        eff_err = math.copysign(abs(err_ratio) - self.depth_deadband, err_ratio)
+        return max(-self.depth_max_rc, min(self.depth_max_rc, self.depth_kp * eff_err))
+
+    def _map_xz_to_rc(self, u_x: float, u_z: float, u_y: float = 0.0) -> Tuple[int, int, int, int]:
+        """Map controller outputs (u_x right, u_z down, u_y forward toward wall) to Tello (a, b, c, d)."""
         max_x = float(self.rc_limits["max_x"])
         max_z = float(self.rc_limits["max_z"])
         u_x_cmd = max(-max_x, min(max_x, u_x)) * int(self.axis_map["x_sign"])
         u_z_cmd = max(-max_z, min(max_z, u_z)) * int(self.axis_map["z_sign"])
+        u_y_cmd = u_y * int(self.axis_map.get("y_sign", 1))
 
-        hold_pitch = int(self.axis_map.get("hold_pitch", 0))
+        hold_pitch = float(self.axis_map.get("hold_pitch", 0))
         hold_yaw = int(self.axis_map.get("hold_yaw", 0))
 
         if self.axis_map["x_channel"] == "pitch":
@@ -125,7 +193,7 @@ class MissionManager:
             b = int(round(u_x_cmd))
         else:
             a = int(round(u_x_cmd))
-            b = hold_pitch
+            b = int(round(max(-30.0, min(30.0, hold_pitch + u_y_cmd))))
         c = int(round(u_z_cmd))
         d = hold_yaw
         return a, b, c, d
@@ -195,6 +263,7 @@ class MissionManager:
         dt: float,
         drone_px: Optional[Tuple[float, float]],
         laser_px: Optional[Tuple[float, float]],
+        raw_wh_px: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, Any]:
         """Advance state machine by dt and compute RC commands + telemetry."""
         self.phase_elapsed_s += dt
@@ -222,17 +291,67 @@ class MissionManager:
                 "err_z_cm": 0.0,
                 "err_radial_cm": 0.0,
                 "should_land": False,
+                "depth_w_px": self.depth_w_ema,
+                "depth_ref_w_px": self.depth_ref_w_px,
             }
+
+        # Collect depth reference samples during hover (after first 0.8s climb), then track width continuously
+        collect_ref = (self.phase == MissionPhase.TAKEOFF_HOVER and self.phase_elapsed_s >= 0.8) or (
+            self.phase == MissionPhase.GO_TO_START and self.depth_ref_w_px is None
+        )
+        self._update_depth_observation(raw_wh_px, collect_ref=collect_ref)
 
         if self.phase == MissionPhase.TAKEOFF_HOVER:
             if self.phase_elapsed_s >= self.takeoff_hover_s:
+                self._lock_depth_ref_if_ready()
+                self.phase_elapsed_s = 0.0
+                self.wp_idx = 0
+                self.progress_steps = 0
+                self.start_hold_accum_s = 0.0
+                self.pid_track_x.reset()
+                self.pid_track_z.reset()
+                if self.goto_start_enabled:
+                    self.phase = MissionPhase.GO_TO_START
+                else:
+                    self.phase = MissionPhase.TRACKING
+
+        elif self.phase == MissionPhase.GO_TO_START:
+            if self.depth_ref_w_px is None and len(self.depth_ref_samples) >= 8:
+                self._lock_depth_ref_if_ready()
+            target_px = (float(self.waypoints_px[0, 0]), float(self.waypoints_px[0, 1]))
+            nearest_px = target_px
+            if drone_px is not None:
+                err_x_cm = (target_px[0] - drone_px[0]) * self.px2cm
+                err_z_cm = (target_px[1] - drone_px[1]) * self.px2cm
+                err_radial_cm = float(np.hypot(err_x_cm, err_z_cm))
+
+                u_x, _ = self.pid_track_x.update(
+                    err_x_cm,
+                    dt,
+                    float(self.rc_limits["max_x"]) * self.goto_start_kp_scale,
+                    deadband_rc=float(self.rc_limits["deadband_rc"]),
+                    min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                )
+                u_z, _ = self.pid_track_z.update(
+                    err_z_cm,
+                    dt,
+                    float(self.rc_limits["max_z"]) * self.goto_start_kp_scale,
+                    deadband_rc=float(self.rc_limits["deadband_rc"]),
+                    min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                )
+                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
+
+                if err_radial_cm <= self.goto_start_tol_cm:
+                    self.start_hold_accum_s += dt
+                else:
+                    self.start_hold_accum_s = 0.0
+
+            if self.start_hold_accum_s >= self.goto_start_hold_s or self.phase_elapsed_s >= self.goto_start_max_s:
+                self._lock_depth_ref_if_ready()
                 self.phase = MissionPhase.TRACKING
                 self.phase_elapsed_s = 0.0
-                if drone_px is not None:
-                    # Snap initial waypoint to closest point on path
-                    dists = np.linalg.norm(self.waypoints_px - np.array(drone_px), axis=1)
-                    self.wp_idx = int(np.argmin(dists))
-                    self.progress_steps = 0
+                self.wp_idx = 0
+                self.progress_steps = 0
                 self.pid_track_x.reset()
                 self.pid_track_z.reset()
 
@@ -274,7 +393,7 @@ class MissionManager:
                     deadband_rc=float(self.rc_limits["deadband_rc"]),
                     min_effective_rc=float(self.rc_limits["min_effective_rc"]),
                 )
-                rc = self._map_xz_to_rc(u_x, u_z)
+                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
 
                 # Completion check
                 if self.ref.closed_loop:
@@ -326,7 +445,7 @@ class MissionManager:
                     deadband_rc=float(self.rc_limits["deadband_rc"]),
                     min_effective_rc=float(self.rc_limits["min_effective_rc"]),
                 )
-                rc = self._map_xz_to_rc(u_x, u_z)
+                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
 
             if drone_px is not None and self.ref.zone_c_px is not None:
                 dist_c_cm = float(np.linalg.norm(np.array(drone_px) - np.array(self.ref.zone_c_px)) * self.px2cm)
@@ -352,7 +471,7 @@ class MissionManager:
 
                 u_x, _ = self.pid_track_x.update(err_x_cm, dt, float(self.rc_limits["max_x"]) * self.align_kp_scale)
                 u_z, _ = self.pid_track_z.update(err_z_cm, dt, float(self.rc_limits["max_z"]) * self.align_kp_scale)
-                rc = self._map_xz_to_rc(u_x, u_z)
+                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
 
                 if err_radial_cm <= self.align_tol_cm:
                     self.align_hold_accum_s += dt
@@ -375,4 +494,6 @@ class MissionManager:
             "err_z_cm": err_z_cm,
             "err_radial_cm": err_radial_cm,
             "should_land": should_land,
+            "depth_w_px": self.depth_w_ema,
+            "depth_ref_w_px": self.depth_ref_w_px,
         }
