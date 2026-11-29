@@ -1,0 +1,378 @@
+"""Mission state machine and lookahead path-following logic for Final Project."""
+
+from enum import IntEnum
+from typing import Dict, Any, Optional, Tuple
+import numpy as np
+
+from pid_controller import PIDFController, PIDFParams
+from track_extractor import SceneReference
+
+
+class MissionPhase(IntEnum):
+    WAIT_START = 0
+    TAKEOFF_HOVER = 1
+    TRACKING = 2
+    LASER_GUIDANCE = 3
+    LAND_ALIGN = 4
+    LANDED = 5
+
+
+PHASE_NAMES = {
+    MissionPhase.WAIT_START: "WAIT_START",
+    MissionPhase.TAKEOFF_HOVER: "TAKEOFF_HOVER",
+    MissionPhase.TRACKING: "TRACKING",
+    MissionPhase.LASER_GUIDANCE: "LASER_GUIDANCE",
+    MissionPhase.LAND_ALIGN: "LAND_ALIGN",
+    MissionPhase.LANDED: "LANDED",
+}
+
+
+class MissionManager:
+    """Coordinates state transitions, setpoint selection, and X/Z PIDF control."""
+
+    def __init__(self, cfg: Dict[str, Any], ref: SceneReference, px2cm: float):
+        self.cfg = cfg
+        self.ref = ref
+        self.px2cm = float(px2cm)
+        self.mode = str(cfg["project"]["mode"]).lower()
+
+        tcfg = cfg["vision_track"]
+        self.lookahead_cm = float(tcfg.get("lookahead_cm", 6.0))
+        self.search_window = int(tcfg.get("progress_search_window", 10))
+        self.ff_rc = float(tcfg.get("tangent_feedforward_rc", 8.0))
+        self.error_slowdown_cm = float(tcfg.get("error_slowdown_cm", 8.0))
+        self.corner_slowdown = float(tcfg.get("corner_slowdown", 0.6))
+        self.finish_tol_cm = float(tcfg.get("finish_tolerance_cm", 16.0))
+        self.laps = float(tcfg.get("laps", 1.0))
+        self.zone_b_reach_cm = float(tcfg.get("zone_b_reach_cm", 22.0))
+        self.zone_c_reach_cm = float(tcfg.get("zone_c_reach_cm", 22.0))
+        self.landing_offset_y_cm = float(tcfg.get("landing_offset_y_cm", 25.0))
+
+        ccfg = cfg["controller"]
+        self.pid_track_x = PIDFController(PIDFParams.from_dict(ccfg["track_pid"]["x"]))
+        self.pid_track_z = PIDFController(PIDFParams.from_dict(ccfg["track_pid"]["z"]))
+        self.pid_laser_x = PIDFController(PIDFParams.from_dict(ccfg["laser_pid"]["x"]))
+        self.pid_laser_z = PIDFController(PIDFParams.from_dict(ccfg["laser_pid"]["z"]))
+
+        lcfg = ccfg["landing_align"]
+        self.align_kp_scale = float(lcfg.get("kp_scale", 0.8))
+        self.align_tol_cm = float(lcfg.get("tolerance_cm", 10.0))
+        self.align_hold_s = float(lcfg.get("hold_time_s", 0.8))
+        self.max_align_s = float(lcfg.get("max_align_time_s", 5.0))
+
+        dcfg = cfg["drone"]
+        self.takeoff_hover_s = float(dcfg.get("takeoff_hover_s", 2.5))
+        self.axis_map = dcfg["axis_mapping"]
+        self.rc_limits = dcfg["rc_limits"]
+
+        self.phase = MissionPhase.WAIT_START
+        self.phase_elapsed_s = 0.0
+        self.wp_idx = 0
+        self.progress_steps = 0
+        self.align_hold_accum_s = 0.0
+        self.last_laser_seen_age_s = 999.0
+        self.last_laser_px: Optional[Tuple[float, float]] = None
+        self.laser_lost_hover_s = float(cfg["vision_laser"].get("lost_hover_s", 0.6))
+
+        self.waypoints_px = ref.waypoints_px
+        self.num_wp = len(self.waypoints_px)
+
+    def start_mission(self) -> None:
+        self.phase = MissionPhase.TAKEOFF_HOVER
+        self.phase_elapsed_s = 0.0
+        self.wp_idx = 0
+        self.progress_steps = 0
+        self.align_hold_accum_s = 0.0
+        self.pid_track_x.reset()
+        self.pid_track_z.reset()
+        self.pid_laser_x.reset()
+        self.pid_laser_z.reset()
+
+    def force_next_phase(self) -> None:
+        """Manual operator override (e.g., Spacebar) to advance phase."""
+        if self.phase == MissionPhase.TAKEOFF_HOVER:
+            self.phase = MissionPhase.TRACKING
+            self.phase_elapsed_s = 0.0
+        elif self.phase == MissionPhase.TRACKING:
+            if self.mode == "theme2_race":
+                self.phase = MissionPhase.LASER_GUIDANCE
+            else:
+                self.phase = MissionPhase.LAND_ALIGN
+            self.phase_elapsed_s = 0.0
+            self.pid_laser_x.reset()
+            self.pid_laser_z.reset()
+        elif self.phase == MissionPhase.LASER_GUIDANCE:
+            self.phase = MissionPhase.LAND_ALIGN
+            self.phase_elapsed_s = 0.0
+            self.align_hold_accum_s = 0.0
+
+    def trigger_land(self) -> None:
+        self.phase = MissionPhase.LANDED
+        self.phase_elapsed_s = 0.0
+
+    def _map_xz_to_rc(self, u_x: float, u_z: float) -> Tuple[int, int, int, int]:
+        """Map controller outputs (u_x in image right, u_z in image down) to Tello (a, b, c, d)."""
+        max_x = float(self.rc_limits["max_x"])
+        max_z = float(self.rc_limits["max_z"])
+        u_x_cmd = max(-max_x, min(max_x, u_x)) * int(self.axis_map["x_sign"])
+        u_z_cmd = max(-max_z, min(max_z, u_z)) * int(self.axis_map["z_sign"])
+
+        hold_pitch = int(self.axis_map.get("hold_pitch", 0))
+        hold_yaw = int(self.axis_map.get("hold_yaw", 0))
+
+        if self.axis_map["x_channel"] == "pitch":
+            a = 0
+            b = int(round(u_x_cmd))
+        else:
+            a = int(round(u_x_cmd))
+            b = hold_pitch
+        c = int(round(u_z_cmd))
+        d = hold_yaw
+        return a, b, c, d
+
+    def _update_waypoint_progress(self, drone_px: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Find nearest waypoint along local window and compute lookahead target, tangent, and turn sharpness."""
+        d_arr = np.array(drone_px, dtype=np.float64)
+        n = self.num_wp
+        if self.ref.closed_loop:
+            cand_indices = [(self.wp_idx + offset) % n for offset in range(-2, self.search_window + 1)]
+            pts = self.waypoints_px[cand_indices]
+            dists = np.linalg.norm(pts - d_arr, axis=1)
+            best_local = int(np.argmin(dists))
+            new_idx = cand_indices[best_local]
+            step_delta = (new_idx - self.wp_idx) % n
+            if step_delta < n // 2:
+                self.progress_steps += step_delta
+            self.wp_idx = new_idx
+        else:
+            lo = max(0, self.wp_idx - 2)
+            hi = min(n, self.wp_idx + self.search_window + 1)
+            pts = self.waypoints_px[lo:hi]
+            dists = np.linalg.norm(pts - d_arr, axis=1)
+            new_idx = lo + int(np.argmin(dists))
+            if new_idx >= self.wp_idx:
+                self.progress_steps += new_idx - self.wp_idx
+                self.wp_idx = new_idx
+
+        nearest_px = self.waypoints_px[self.wp_idx]
+
+        # Advance along waypoints by lookahead_cm
+        lookahead_px = self.lookahead_cm / self.px2cm
+        accum = 0.0
+        tgt_idx = self.wp_idx
+        steps = 0
+        while accum < lookahead_px and steps < n - 1:
+            nxt = (tgt_idx + 1) % n if self.ref.closed_loop else min(n - 1, tgt_idx + 1)
+            if nxt == tgt_idx:
+                break
+            accum += float(np.linalg.norm(self.waypoints_px[nxt] - self.waypoints_px[tgt_idx]))
+            tgt_idx = nxt
+            steps += 1
+        target_px = self.waypoints_px[tgt_idx]
+
+        # Unit tangent vector at nearest waypoint + corner curvature factor (0=sharp 90deg, 1=straight)
+        def _wp(idx: int) -> np.ndarray:
+            return self.waypoints_px[idx % n] if self.ref.closed_loop else self.waypoints_px[max(0, min(n - 1, idx))]
+
+        v_in = _wp(self.wp_idx) - _wp(self.wp_idx - 4)
+        v_out = _wp(self.wp_idx + 4) - _wp(self.wp_idx)
+        n_in, n_out = float(np.linalg.norm(v_in)), float(np.linalg.norm(v_out))
+        if n_in > 1e-6 and n_out > 1e-6:
+            cos_turn = max(0.0, min(1.0, float(np.dot(v_in, v_out) / (n_in * n_out))))
+        else:
+            cos_turn = 1.0
+
+        nxt_tan = _wp(self.wp_idx + 1)
+        prev_tan = _wp(self.wp_idx - 1)
+        tan_vec = nxt_tan - prev_tan
+        tan_norm = float(np.linalg.norm(tan_vec))
+        unit_tan = tan_vec / tan_norm if tan_norm > 1e-6 else np.zeros(2)
+
+        return nearest_px, target_px, unit_tan, cos_turn
+
+    def step(
+        self,
+        dt: float,
+        drone_px: Optional[Tuple[float, float]],
+        laser_px: Optional[Tuple[float, float]],
+    ) -> Dict[str, Any]:
+        """Advance state machine by dt and compute RC commands + telemetry."""
+        self.phase_elapsed_s += dt
+        rc = (0, 0, 0, 0)
+        target_px: Optional[Tuple[float, float]] = None
+        nearest_px: Optional[Tuple[float, float]] = None
+        err_x_cm = 0.0
+        err_z_cm = 0.0
+        err_radial_cm = 0.0
+        should_land = False
+
+        if laser_px is not None:
+            self.last_laser_px = laser_px
+            self.last_laser_seen_age_s = 0.0
+        else:
+            self.last_laser_seen_age_s += dt
+
+        if self.phase == MissionPhase.WAIT_START or self.phase == MissionPhase.LANDED:
+            return {
+                "phase": self.phase,
+                "rc": (0, 0, 0, 0),
+                "target_px": None,
+                "nearest_px": None,
+                "err_x_cm": 0.0,
+                "err_z_cm": 0.0,
+                "err_radial_cm": 0.0,
+                "should_land": False,
+            }
+
+        if self.phase == MissionPhase.TAKEOFF_HOVER:
+            if self.phase_elapsed_s >= self.takeoff_hover_s:
+                self.phase = MissionPhase.TRACKING
+                self.phase_elapsed_s = 0.0
+                if drone_px is not None:
+                    # Snap initial waypoint to closest point on path
+                    dists = np.linalg.norm(self.waypoints_px - np.array(drone_px), axis=1)
+                    self.wp_idx = int(np.argmin(dists))
+                    self.progress_steps = 0
+                self.pid_track_x.reset()
+                self.pid_track_z.reset()
+
+        elif self.phase == MissionPhase.TRACKING:
+            if drone_px is None:
+                rc = (0, 0, 0, 0)
+            else:
+                n_px, t_px, unit_tan, cos_turn = self._update_waypoint_progress(drone_px)
+                nearest_px = (float(n_px[0]), float(n_px[1]))
+                target_px = (float(t_px[0]), float(t_px[1]))
+
+                # Cross-track radial error to nearest ideal centerline point (for analysis!)
+                err_radial_cm = float(np.linalg.norm(np.array(drone_px) - n_px) * self.px2cm)
+
+                # Control error toward lookahead target (cm)
+                err_x_cm = (target_px[0] - drone_px[0]) * self.px2cm
+                err_z_cm = (target_px[1] - drone_px[1]) * self.px2cm
+
+                # Adaptive feedforward: brake when drifting off-line or approaching sharp 90deg corners
+                err_scale = max(0.15, 1.0 - err_radial_cm / max(1.0, self.error_slowdown_cm))
+                turn_scale = (1.0 - self.corner_slowdown) + self.corner_slowdown * cos_turn
+                eff_ff = self.ff_rc * err_scale * turn_scale
+                ff_x = float(unit_tan[0]) * eff_ff
+                ff_z = float(unit_tan[1]) * eff_ff
+
+                u_x, _ = self.pid_track_x.update(
+                    err_x_cm,
+                    dt,
+                    float(self.rc_limits["max_x"]),
+                    feedforward=ff_x,
+                    deadband_rc=float(self.rc_limits["deadband_rc"]),
+                    min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                )
+                u_z, _ = self.pid_track_z.update(
+                    err_z_cm,
+                    dt,
+                    float(self.rc_limits["max_z"]),
+                    feedforward=ff_z,
+                    deadband_rc=float(self.rc_limits["deadband_rc"]),
+                    min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                )
+                rc = self._map_xz_to_rc(u_x, u_z)
+
+                # Completion check
+                if self.ref.closed_loop:
+                    required_steps = int(round(self.laps * self.num_wp))
+                    dist_to_start_cm = float(
+                        np.linalg.norm(np.array(drone_px) - self.waypoints_px[0]) * self.px2cm
+                    )
+                    if self.progress_steps >= max(10, required_steps - 6) and dist_to_start_cm <= self.finish_tol_cm:
+                        self.phase = MissionPhase.LAND_ALIGN
+                        self.phase_elapsed_s = 0.0
+                        self.align_hold_accum_s = 0.0
+                else:
+                    # Theme 2: reached end of track or Zone B
+                    b_px = self.ref.zone_b_px if self.ref.zone_b_px is not None else tuple(self.waypoints_px[-1])
+                    dist_b_cm = float(np.linalg.norm(np.array(drone_px) - np.array(b_px)) * self.px2cm)
+                    if (
+                        self.wp_idx >= self.num_wp - 4
+                        or (self.progress_steps > self.num_wp * 0.55 and dist_b_cm <= self.zone_b_reach_cm)
+                    ):
+                        self.phase = MissionPhase.LASER_GUIDANCE
+                        self.phase_elapsed_s = 0.0
+                        self.pid_laser_x.reset()
+                        self.pid_laser_z.reset()
+
+        elif self.phase == MissionPhase.LASER_GUIDANCE:
+            active_laser = (
+                self.last_laser_px if self.last_laser_seen_age_s <= self.laser_lost_hover_s else None
+            )
+            if drone_px is None or active_laser is None:
+                rc = (0, 0, 0, 0)
+            else:
+                target_px = active_laser
+                nearest_px = active_laser
+                err_x_cm = (target_px[0] - drone_px[0]) * self.px2cm
+                err_z_cm = (target_px[1] - drone_px[1]) * self.px2cm
+                err_radial_cm = float(np.hypot(err_x_cm, err_z_cm))
+
+                u_x, _ = self.pid_laser_x.update(
+                    err_x_cm,
+                    dt,
+                    float(self.rc_limits["max_x"]),
+                    deadband_rc=float(self.rc_limits["deadband_rc"]),
+                    min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                )
+                u_z, _ = self.pid_laser_z.update(
+                    err_z_cm,
+                    dt,
+                    float(self.rc_limits["max_z"]),
+                    deadband_rc=float(self.rc_limits["deadband_rc"]),
+                    min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                )
+                rc = self._map_xz_to_rc(u_x, u_z)
+
+            if drone_px is not None and self.ref.zone_c_px is not None:
+                dist_c_cm = float(np.linalg.norm(np.array(drone_px) - np.array(self.ref.zone_c_px)) * self.px2cm)
+                if dist_c_cm <= self.zone_c_reach_cm and self.phase_elapsed_s > 1.0:
+                    self.phase = MissionPhase.LAND_ALIGN
+                    self.phase_elapsed_s = 0.0
+                    self.align_hold_accum_s = 0.0
+
+        elif self.phase == MissionPhase.LAND_ALIGN:
+            if self.mode == "theme2_race" and self.ref.zone_c_px is not None:
+                target_px = (
+                    float(self.ref.zone_c_px[0]),
+                    float(self.ref.zone_c_px[1] + self.landing_offset_y_cm / self.px2cm),
+                )
+            else:
+                target_px = (float(self.waypoints_px[0, 0]), float(self.waypoints_px[0, 1]))
+            nearest_px = target_px
+
+            if drone_px is not None:
+                err_x_cm = (target_px[0] - drone_px[0]) * self.px2cm
+                err_z_cm = (target_px[1] - drone_px[1]) * self.px2cm
+                err_radial_cm = float(np.hypot(err_x_cm, err_z_cm))
+
+                u_x, _ = self.pid_track_x.update(err_x_cm, dt, float(self.rc_limits["max_x"]) * self.align_kp_scale)
+                u_z, _ = self.pid_track_z.update(err_z_cm, dt, float(self.rc_limits["max_z"]) * self.align_kp_scale)
+                rc = self._map_xz_to_rc(u_x, u_z)
+
+                if err_radial_cm <= self.align_tol_cm:
+                    self.align_hold_accum_s += dt
+                else:
+                    self.align_hold_accum_s = 0.0
+            else:
+                self.align_hold_accum_s += dt
+
+            if self.align_hold_accum_s >= self.align_hold_s or self.phase_elapsed_s >= self.max_align_s:
+                should_land = True
+                self.phase = MissionPhase.LANDED
+                rc = (0, 0, 0, 0)
+
+        return {
+            "phase": self.phase,
+            "rc": rc,
+            "target_px": target_px,
+            "nearest_px": nearest_px,
+            "err_x_cm": err_x_cm,
+            "err_z_cm": err_z_cm,
+            "err_radial_cm": err_radial_cm,
+            "should_land": should_land,
+        }

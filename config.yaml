@@ -1,0 +1,293 @@
+# ==============================================================================
+# NTUEE 自動控制實驗 Final Project - 主控參數設定檔 (Python 與 MATLAB 共用)
+# ==============================================================================
+# 說明：
+#   1. 所有可調參數皆集中於此檔案，修改後直接重新執行程式即可生效。
+#   2. Python 即時飛控系統與 MATLAB 模擬/分析系統會讀取同一份 config.yaml。
+#   3. 建議先用 project.dry_run: true 進行離線模擬測試，確認畫面與軌跡無誤後再實飛。
+# ==============================================================================
+
+# ==============================================================================
+# 0. 執行模式與資料來源切換 [共用：實飛時請確認 dry_run: false 且 video_source: "camera"]
+# ==============================================================================
+project:
+  # 執行關卡模式：
+  #   "theme1_circle" : 主題 1 - 圓形軌跡循跡 (繞一圈後降落)
+  #   "theme1_square" : 主題 1 - 方形軌跡循跡 (繞一圈後降落)
+  #   "theme2_race"   : 主題 2 - 循跡(A->B) + 雷射導引(B->C) + 平台降落(D)
+  mode: "theme1_circle"
+
+  # 試飛/模擬開關：
+  #   true  = 不連線真實無人機，使用 Lab1 系統鑑別模型在畫面上模擬無人機動態 (安全測試用)
+  #   false = 連線真實 Tello 無人機 (192.168.10.1) 進行實際飛行
+  dry_run: false
+
+  # 影像來源：
+  #   "camera"             = 使用外接 USB 攝影機 (實飛 / 現場預覽用)
+  #   "../Lab2/MyStreamCam2.mp4" = 讀取錄影檔回放測試影像追蹤 (搭配 dry_run: true)
+  # video_source: "camera"
+  video_source: "synthetic"
+
+  # 輸出紀錄資料夾 (相對於 Final/)
+  output_dir: "logs"
+
+# ==============================================================================
+# 1. 無人機通訊與安全設定 [實飛核心 — 方向極性與限速在此調] (Tello SDK 3.0 UDP)
+# ==============================================================================
+drone:
+  ip: "192.168.10.1"
+  cmd_port: 8889
+  state_port: 8890
+  control_rate_hz: 25.0         # 控制迴圈頻率 (Hz)，建議 20~30 Hz
+  cmd_timeout_s: 0.5            # UDP 指令逾時 (秒)
+  min_battery_pct: 20           # 低於此電量拒絕起飛並警告
+
+  # 起飛與初始對位設定
+  takeoff_hover_s: 2.5          # takeoff 後穩定懸停秒數
+  initial_up_cm: 0              # 起飛後額外上升高度 (cm)，若起飛點太低可設 20~40
+  auto_takeoff_on_start: false  # false = 按空白鍵(SPACE)起飛；true = 學完背景後自動起飛
+
+  # 座標軸與正負號映射 (實飛前務必在預覽畫面確認方向！)
+  # rc a b c d 定義：a=roll(左右), b=pitch(前後), c=throttle(上下), d=yaw(旋轉)
+  # 假設攝影機正對牆面：
+  #   影像 X 軸往右 (+dx) -> 若無人機機頭背對攝影機(朝牆面)，往右飛是 roll +a (x_sign: 1)
+  #   影像 X 軸往右 (+dx) -> 若無人機機頭朝向攝影機(背對牆面)，往右飛是 roll -a (x_sign: -1)
+  #   影像 Y 軸往下 (+dy) -> 無人機往下飛是 throttle -c (z_sign: -1)
+  axis_mapping:
+    x_channel: "roll"           # "roll" (a) 或 "pitch" (b)
+    x_sign: 1                   # +1 或 -1 (若發現左右飛反方向，改這個符號！)
+    z_channel: "throttle"       # "throttle" (c)
+    z_sign: -1                  # 影像座標向下為正，無人機向上為正，通常為 -1
+    hold_pitch: 0               # 前後微調補償 (-20~20)，避免無人機貼牆或遠離牆面
+    hold_yaw: 0                 # 偏航微調補償 (-20~20)
+
+  # RC 輸出限幅與抗靜摩擦 (Tello rc 範圍 -100 ~ +100)
+  rc_limits:
+    max_x: 35                   # 水平最大 RC 輸出 (實飛初期建議 25~35，熟練可調至 50)
+    max_z: 40                   # 垂直最大 RC 輸出
+    deadband_rc: 0              # 小於此 RC 值直接歸零
+    min_effective_rc: 6         # 最小有效推力補償：當非零輸出時至少給到此值以克服風阻/死區 (0=關閉)
+
+# ==============================================================================
+# 2. 外接攝影機與像素比例尺校正 [實飛必調 — 進場架好腳架後校正 px2cm 與 roi]
+# ==============================================================================
+camera:
+  index: 0                      # USB Webcam 編號 (0=內建或第一個外接，1=第二個)
+  backend: "dshow"              # Windows USB 相機強烈建議 "dshow"，避免 MSMF 卡在設定 FPS
+  width: 1280
+  height: 720
+  fps: 30
+  flip_horizontal: false        # 是否左右鏡像翻轉畫面
+  # 空間比例尺 (cm / pixel)：
+  # 圓形直徑 150 cm / 畫面中圓形直徑像素數 = px2cm
+  # 例如 720p 畫面中 150 cm 圓約佔 500 px -> 150 / 500 = 0.30 cm/px
+  # 可執行 python python/calibrate_scale.py 點兩點自動校正並更新此值！
+  px2cm: 0.48385
+  # 感興趣區域 ROI [x, y, w, h]，設為 [0, 0, 0, 0] 表示使用全畫面
+  # 強烈建議框出地圖牆面範圍，避免旁邊走動的人被 GMM 當成無人機！
+  roi: [526, 4, 527, 716]
+
+# ==============================================================================
+# 3. 無人機影像追蹤參數 [實飛必調 — 陰影剔除/靜止防消失/反光片] (Lab 2 v9)
+# ==============================================================================
+vision_drone:
+  # 追蹤模式：
+  #   "hybrid"  : GMM 背景相減 + 靜態背景差分 + 可選色彩標記輔助 (最推薦！懸停也不會消失)
+  #   "gmm"     : 純 Lab 2 v9 GMM 動態背景模型
+  #   "bg_diff" : 純靜態背景相減 (抗懸停消失最佳，但環境光不能劇烈變化)
+  method: "hybrid"
+
+  bg_learn_frames: 25           # 起飛前學習乾淨背景的幀數
+  blur_sigma: 2.0               # 高斯模糊 sigma (Lab2 v9: 2.0)
+  shadow_thresh: 175            # 白牆陰影剔除亮度門檻 (0~255)，若牆面很亮可調 160~200，0=關閉
+  suppress_brighter_hole: true  # 起飛後只追比乾淨背景暗的實體機身，過濾無人機離開地板留下的亮色破洞殘影
+  gmm_history: 400              # GMM 記憶長度 (越大越不容易把懸停無人機學進背景)
+  gmm_var_threshold: 22.0       # GMM 前景變異數門檻
+  gmm_learning_rate: 0.002      # 起飛後 GMM 學習率 (調小以防止懸停時無人機融入背景)
+  static_diff_thresh: 20        # 靜態背景差門檻 (0~255，降為 20 避免飛機壓過紅線時變小遺失)
+
+  # 形態學濾波 (Lab2 v9 三明治形態學)
+  pre_min_area_px: 30           # 閉運算前去除極小噪點
+  morph_close_radius: 10        # 閉運算圓盤半徑 (連接無人機機身與槳葉)
+  min_area_px: 150              # 連續追蹤最小面積
+  init_min_area_px: 280         # 起飛點火門檻面積
+  max_area_px: 35000            # 過大面積排除 (防止整個人走過去被鎖定)
+
+  # Kalman 濾波器 (零相位延遲速度前饋)
+  kalman:
+    q_pos: 10.0
+    q_vel: 80.0
+    r_pos: 6.0
+
+  # 自適應 EMA 平滑與防爆衝機制 (Lab2 v9)
+  adaptive_ema:
+    alpha_min: 0.30             # 懸停微動權重 (防抖)
+    alpha_max: 0.92             # 高速緊貼權重 (消延遲)
+    vel_scale_px: 12.0          # 單幀位移達此像素即全速緊貼
+    alpha_size: 0.20            # 外接框尺寸平滑權重
+  max_jump_px: 160.0            # 單幀最大合理移動距離 (px)
+  max_coast_frames: 8           # 短暫遺失目標時慣性預測幀數
+
+  # 可選：機身亮色反光片/LED 輔助偵測 (如講義 p.5 黃色反光片或紅色 LED)
+  marker_assist:
+    enabled: false              # 若貼了螢光黃/亮綠反光片建議改 true
+    hsv_low: [20, 110, 120]     # OpenCV HSV: H(0~179), S(0~255), V(0~255)
+    hsv_high: [38, 255, 255]
+    weight_boost: true
+
+# ==============================================================================
+# 4. 牆面標準路徑與貼線控制參數 [實飛＋模擬共用 — 紅藍HSV / lookahead / 煞車]
+# ==============================================================================
+vision_track:
+  # 紅色軌跡 HSV 範圍 (OpenCV H: 0~179，紅色橫跨 0 附近與 170~179)
+  # 若現場燈光偏暖/偏冷，請執行 python python/calibrate_hsv.py 微調
+  red_hsv_low1: [0, 85, 70]
+  red_hsv_high1: [0, 255, 255]
+  red_hsv_low2: [165, 85, 70]
+  red_hsv_high2: [179, 255, 255]
+
+  # Theme 2 藍色方塊 (B 點與 C 點) HSV 範圍
+  blue_hsv_low: [95, 90, 70]
+  blue_hsv_high: [130, 255, 255]
+  blue_min_area_px: 200
+
+  # Theme 2 黑色障礙物 HSV 亮度上限 (僅供顯示與安全檢查)
+  black_v_max: 65
+  black_s_max: 90
+  black_min_area_px: 500
+
+  # 路徑抽取參數
+  track_min_area_px: 1500
+  circle_direction: "ccw"       # "ccw" (逆時針) 或 "cw" (順時針)
+  circle_start_deg: 90.0        # 影像座標(y向下) 90度 = 底部起點 (H=50cm)
+  square_direction: "ccw"
+  square_start_corner: "bottom" # "bottom" / "bottom_right" / "bottom_left"
+  num_waypoints: 180            # 重採樣路徑點數
+  laps: 1.0                     # Theme 1 繞行圈數
+
+  # 前瞻追蹤與貼線煞車演算法 (Lookahead + Adaptive Slowdown)
+  # 想要更貼線：縮小 lookahead_cm、降低 tangent_feedforward_rc、或縮小 error_slowdown_cm
+  lookahead_cm: 6.0             # 建議 5~10 cm；太小會走走停停，太大會在彎道與轉角切西瓜
+  progress_search_window: 10    # 只往前搜尋最近 N 個路徑點，避免 Theme 2 S彎跳線
+  tangent_feedforward_rc: 8.0   # 沿路徑切線方向的巡航前饋力道 (0=純PID，8~15可加速繞圈)
+  error_slowdown_cm: 8.0        # 偏離中心線達此公分數時自動減速煞車，優先吸回白線！
+  corner_slowdown: 0.65         # 遇 90 度急轉彎自動減速比例 (0=不減速，0.6~0.8=轉角減速防甩尾)
+  finish_tolerance_cm: 16.0     # 到達終點/起點完成圈數判定半徑 (cm)
+
+  # Theme 2 藍方塊切換判定
+  zone_b_reach_cm: 22.0         # 到達上方藍方塊 B 切換至雷射導引的距離門檻 (cm)
+  zone_c_reach_cm: 22.0         # 到達下方藍方塊 C 切換至對位降落的距離門檻 (cm)
+  landing_offset_y_cm: 25.0     # C 點下方降落平台 D 的垂直偏移 (若靠下方視野看不到平台可設 0~25)
+
+# ==============================================================================
+# 5. 雷射筆導引偵測設定 [實飛必調 (Theme 2) — 依現場紅/綠雷射筆調整]
+# ==============================================================================
+vision_laser:
+  color: "green"                # "red" (紅光雷射筆) 或 "green" (綠光雷射筆)
+  # 紅光雷射通常中心過曝偏白，外圈帶高飽和紅/洋紅，HSV 容許度稍寬但要求高亮度 V
+  red_hsv_low1: [0, 60, 190]
+  red_hsv_high1: [15, 255, 255]
+  red_hsv_low2: [160, 60, 190]
+  red_hsv_high2: [179, 255, 255]
+  green_hsv_low: [45, 28, 200]
+  green_hsv_high: [96, 255, 255]
+  min_brightness_v: 200         # 雷射點核心亮度門檻 (0~255)
+  min_area_px: 3
+  max_area_px: 650
+  ema_alpha: 0.65
+  lost_hover_s: 0.6             # 雷射暫時遮蔽或閃爍時維持懸停秒數
+  ignore_drone_radius_px: 35    # 排除無人機自身反光或 LED 區域，避免雷射鎖到自己
+
+# ==============================================================================
+# 6. PIDF 控制器參數 [實飛核心 — 影響飛得穩不穩、貼不貼] (Lab 3 架構)
+# ==============================================================================
+# 控制器離散形式 (Parallel PIDF + Anti-windup)：
+#   u = Kp * e + Ki * integral(e) + Kd * de_filtered/dt
+#   其中微分濾波器時間常數 Tf = 1 / N，採用一階低通濾波抑制影像雜訊
+#
+# 注意單位差異：
+#   - 實體控制輸入誤差 e 單位為「公分 (cm)」，輸出 u 為 Tello「RC 指令 (-100~100)」。
+#   - Lab 3 原始設計 (Cx: Kp=5.3387, Ki=2.3982, Kd=2.7814; Cz: Kp=2.7718, Ki=5.4703, Kd=0.3489)
+#     是針對無因次化模擬模型設計的。在實體飛行時，誤差 e_cm 往往為 5~30 cm，
+#     因此請在此直接調整「物理 RC/cm」增益！(我們在 MATLAB 中也會同步做物理比例換算驗證)
+controller:
+  # --- (A) 循跡飛行 PIDF (Theme 1 & Theme 2 A->B) ---
+  track_pid:
+    x:
+      kp: 0.50                  # 建議起始範圍 0.4 ~ 1.2 (RC / cm)；Lab1 X軸阻尼較低，Kp須搭配Kd
+      ki: 0.01                  # 消除穩態誤差 (位置系統本身含積分特性，Ki 小幅即可)
+      kd: 0.65                  # 抑制超越量與震盪 (太小會左右搖晃，太大會高頻抖動)
+      tf: 0.04                  # 微分濾波時間常數 Tf (秒)，即 N = 1/Tf = 25 rad/s
+      integral_limit: 120.0     # Anti-windup 積分夾限
+      error_deadband_cm: 1.0    # 誤差小於 1 cm 不積累微調，減少懸停抖動
+    z:
+      kp: 1.40                  # 垂直軸阻尼高 (Lab1/Lab3 Z軸 zeta=0.8)，可給較高Kp讓高度緊貼軌跡
+      ki: 0.04
+      kd: 0.40
+      tf: 0.04
+      integral_limit: 120.0
+      error_deadband_cm: 1.0
+
+  # --- (B) 雷射導引追隨 PIDF (Theme 2 B->C) ---
+  laser_pid:
+    x:
+      kp: 0.55                  # 雷射追隨可稍微靈敏一點
+      ki: 0.01
+      kd: 0.52
+      tf: 0.05
+      integral_limit: 100.0
+      error_deadband_cm: 1.5
+    z:
+      kp: 1.00
+      ki: 0.04
+      kd: 0.30
+      tf: 0.05
+      integral_limit: 100.0
+      error_deadband_cm: 1.5
+
+  # --- (C) 降落前對位收斂參數 ---
+  landing_align:
+    kp_scale: 0.8
+    tolerance_cm: 10.0          # 對準目標誤差小於此值持續 hold_time_s 即執行降落
+    hold_time_s: 0.8
+    max_align_time_s: 5.0       # 超時直接降落避免電量耗盡
+
+# ==============================================================================
+# 7. Lab 1 / Lab 3 模型與模擬器參數 [僅模擬用 SIM ONLY — dry_run: false 實飛時完全不讀取]
+# ==============================================================================
+lab1_lab3_reference:
+  # Lab 1 鑑別受控體 G(s) = num(s) / den(s)
+  Gx_num: [1.0]
+  Gx_den: [1.0, 0.9, 1.0]       # wn = 1.0 rad/s, zeta = 0.45
+  Gy_num: [4.0]
+  Gy_den: [1.0, 2.4, 4.0]       # wn = 2.0 rad/s, zeta = 0.60
+  Gz_num: [12.25]
+  Gz_den: [1.0, 5.6, 12.25]     # wn = 3.5 rad/s, zeta = 0.80
+
+  # Lab 3 模擬調好之無因次 PIDF (供 MATLAB verify_controller_sim.m 對照用)
+  lab3_Cx: {kp: 5.3387, ki: 2.3982, kd: 2.7814, tf: 0.0027}
+  lab3_Cy: {kp: 18.2935, ki: 19.3111, kd: 3.9556, tf: 0.0005377}
+  lab3_Cz: {kp: 2.7718, ki: 5.4703, kd: 0.3489, tf: 0.0016}
+
+  # Python dry_run 模式下的虛擬無人機物理映射 (RC -> cm/s^2 或速度動態)
+  sim_rc_to_vel_cm_s: 1.4
+  sim_noise_cm: 0.4
+
+# ==============================================================================
+# 8. 電腦同步顯示 HUD 與存檔開關 [共用 — 實飛若嫌卡頓可關 save_video_raw]
+# ==============================================================================
+logging:
+  save_video_raw: true
+  save_video_hud: true
+  save_csv: true
+  save_mat: true                # 使用 scipy.io.savemat 直接存成 MATLAB 可讀的 .mat 檔！
+  hud_scale: 1.0                # 顯示視窗縮放比例 (若螢幕較小可設 0.75)
+
+# ==============================================================================
+# 9. 飛行後效能分析規格 [僅 MATLAB 飛後出圖用 POST-FLIGHT — 實飛當下不讀取]
+# ==============================================================================
+analysis:
+  settling_tolerance_pct: 5.0   # 穩態容許帶 (2% 或 5%，對應講義 p.6)
+  transient_window_s: 4.0       # 計算暫態指標之起始區間或切換區間
+  steady_state_tail_pct: 40.0   # 取後段多少百分比計算穩態誤差 e_ss
+  figure_dpi: 300
