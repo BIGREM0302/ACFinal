@@ -40,6 +40,14 @@ def normalize_mode(mode: str) -> str:
     return "theme1"
 
 
+def _polyline_length_px(pts: np.ndarray, closed: bool) -> float:
+    """Return total arc length (in pixels) of a 2D polyline."""
+    if len(pts) < 2:
+        return 0.0
+    pts_ext = np.vstack([pts, pts[0:1]]) if closed else pts
+    return float(np.sum(np.linalg.norm(np.diff(pts_ext, axis=0), axis=1)))
+
+
 def _resample_polyline(pts: np.ndarray, num_points: int, closed: bool) -> np.ndarray:
     """Resample a 2D polyline to evenly spaced waypoints."""
     if len(pts) < 2:
@@ -55,6 +63,25 @@ def _resample_polyline(pts: np.ndarray, num_points: int, closed: bool) -> np.nda
     x_new = np.interp(target_d, cum, pts_ext[:, 0])
     y_new = np.interp(target_d, cum, pts_ext[:, 1])
     return np.column_stack([x_new, y_new])
+
+
+def _resample_by_spacing(
+    pts: np.ndarray,
+    px2cm: float,
+    spacing_cm: float,
+    closed: bool,
+    fallback_num_points: int = 180,
+) -> np.ndarray:
+    """Resample polyline to uniform physical spacing (cm); falls back to fixed count if spacing_cm <= 0."""
+    if len(pts) < 2:
+        return pts
+    if spacing_cm > 0.0:
+        total_cm = _polyline_length_px(pts, closed=closed) * max(1e-6, px2cm)
+        n_segs = max(24, min(600, int(round(total_cm / spacing_cm))))
+        num_points = n_segs if closed else (n_segs + 1)
+    else:
+        num_points = max(12, int(fallback_num_points))
+    return _resample_polyline(pts, num_points, closed=closed)
 
 
 def _zhang_suen_thinning(binary_img: np.ndarray) -> np.ndarray:
@@ -196,6 +223,7 @@ def _smooth_corners_within_band(
     closed: bool,
     smooth_cm: float,
     max_offset_cm: float,
+    spacing_cm: float = 0.0,
 ) -> np.ndarray:
     """Round sharp corners into smooth racing-line arcs guaranteed to stay inside the red band."""
     if smooth_cm <= 0.1 or max_offset_cm <= 0.05 or len(pts) < 10:
@@ -261,7 +289,7 @@ def _smooth_corners_within_band(
                     hi = mid
             out[i] = pts[i] + lo * delta
 
-    return _resample_polyline(out, n, closed=closed)
+    return _resample_by_spacing(out, px2cm, spacing_cm, closed=closed, fallback_num_points=n)
 
 
 def _orient_and_roll_closed_loop(
@@ -346,7 +374,9 @@ def _extract_closed_band_centerline(
     hole_cnt: np.ndarray,
     shape_hw: Tuple[int, int],
     raw_red_mask: np.ndarray,
-    num_points: int,
+    px2cm: float,
+    spacing_cm: float,
+    fallback_num_points: int,
     direction: str,
     start_position: str,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
@@ -369,7 +399,7 @@ def _extract_closed_band_centerline(
 
     mid_cnt = max(mid_cnts, key=cv2.contourArea)
     pts = mid_cnt.reshape(-1, 2).astype(np.float64)
-    pts = _resample_polyline(pts, num_points, closed=True)
+    pts = _resample_by_spacing(pts, px2cm, spacing_cm, closed=True, fallback_num_points=fallback_num_points)
     pts = _orient_and_roll_closed_loop(pts, direction=direction, start_position=start_position)
     pts, white_hits = _snap_path_to_white_line(pts, band_mask, raw_red_mask, closed=True)
     return pts, band_mask, white_hits
@@ -380,7 +410,9 @@ def _extract_open_band_centerline(
     raw_red_mask: np.ndarray,
     start_hint_xy: Tuple[float, float],
     end_hint_xy: Optional[Tuple[float, float]],
-    num_points: int,
+    px2cm: float,
+    spacing_cm: float,
+    fallback_num_points: int,
 ) -> Tuple[np.ndarray, int]:
     """Extract ordered centerline of an open red band via thinning + spur pruning + chain walk (no BFS)."""
     h, w = band_mask.shape
@@ -530,7 +562,7 @@ def _extract_open_band_centerline(
         py = np.convolve(np.pad(ordered[:, 1], pad, mode="edge"), kernel, mode="valid")
         ordered = np.column_stack([px, py])
 
-    ordered = _resample_polyline(ordered, num_points, closed=False)
+    ordered = _resample_by_spacing(ordered, px2cm, spacing_cm, closed=False, fallback_num_points=fallback_num_points)
     ordered, white_hits = _snap_path_to_white_line(ordered, band_mask, raw_red_mask, closed=False)
     return ordered, white_hits
 
@@ -561,7 +593,8 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
     tcfg = cfg["vision_track"]
     px2cm = float(cfg.get("camera", {}).get("px2cm", 0.4))
     h_img, w_img = bg_bgr.shape[:2]
-    num_wp = int(tcfg.get("num_waypoints", 180))
+    spacing_cm = float(tcfg.get("waypoint_spacing_cm", 2.5))
+    fallback_wp = int(tcfg.get("num_waypoints", 180))
     smooth_cm = float(tcfg.get("corner_smooth_cm", 8.0))
     max_offset_cm = float(tcfg.get("corner_smooth_max_offset_cm", 4.5))
     min_track_area = int(tcfg.get("track_min_area_px", 1500))
@@ -579,19 +612,28 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
         outer_c, hole_c = _pick_largest_closed_band(contours, hierarchy, min_track_area)
         if outer_c is not None and hole_c is not None:
             raw_wps, band_mask, white_hits = _extract_closed_band_centerline(
-                outer_c, hole_c, (h_img, w_img), raw_red_mask, num_wp, direction, start_pos
+                outer_c, hole_c, (h_img, w_img), raw_red_mask, px2cm, spacing_cm, fallback_wp, direction, start_pos
             )
             if len(raw_wps) >= 3:
                 wps = _smooth_corners_within_band(
-                    raw_wps, band_mask, px2cm, closed=True, smooth_cm=smooth_cm, max_offset_cm=max_offset_cm
+                    raw_wps,
+                    band_mask,
+                    px2cm,
+                    closed=True,
+                    smooth_cm=smooth_cm,
+                    max_offset_cm=max_offset_cm,
+                    spacing_cm=spacing_cm,
                 )
+                n_final = len(wps)
+                actual_ds_cm = (_polyline_length_px(wps, closed=True) * px2cm) / max(1, n_final)
                 circle_params = _estimate_circle_params_if_circular(wps)
-                src_desc = f"white-line snap ({white_hits}/{num_wp})" if white_hits > 0 else "medial centerline"
+                src_desc = f"white-line snap ({white_hits}/{len(raw_wps)})" if white_hits > 0 else "medial centerline"
                 shape_desc = (
                     f"circular r≈{circle_params[2]:.1f}px" if circle_params is not None else "arbitrary closed loop"
                 )
                 notes.append(
-                    f"Theme 1 loop extracted ({shape_desc}, {src_desc}, dir={direction}, corner_smooth={smooth_cm:.1f}cm)"
+                    f"Theme 1 loop extracted ({shape_desc}, {n_final} pts @ {actual_ds_cm:.2f}cm, "
+                    f"{src_desc}, dir={direction}, corner_smooth={smooth_cm:.1f}cm)"
                 )
                 return SceneReference(
                     waypoints_px=wps,
@@ -605,7 +647,9 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
         cx, cy = w_img * 0.5, h_img * 0.48
         r_mid = min(w_img, h_img) * 0.32
         dir_sign = -1.0 if direction == "ccw" else 1.0
-        angles = np.deg2rad(90.0) + dir_sign * np.linspace(0.0, 2.0 * np.pi, num_wp, endpoint=False)
+        circ_cm = 2.0 * np.pi * r_mid * px2cm
+        n_fb = max(24, min(600, int(round(circ_cm / spacing_cm)))) if spacing_cm > 0 else fallback_wp
+        angles = np.deg2rad(90.0) + dir_sign * np.linspace(0.0, 2.0 * np.pi, n_fb, endpoint=False)
         wps = np.column_stack([cx + r_mid * np.cos(angles), cy + r_mid * np.sin(angles)])
         notes.append("WARNING: 未偵測到封閉紅色軌跡，改用預設畫面中央圓形軌跡！請檢查 HSV 與 ROI。")
         return SceneReference(
@@ -664,13 +708,26 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
         start_hint = (float(np.mean(bottom_pts[:, 0])), float(np.max(bottom_pts[:, 1])))
         end_hint = zone_b_px if zone_b_px is not None else (float(np.min(rx)), float(np.min(ry)))
 
-        raw_wps, white_hits = _extract_open_band_centerline(comp_mask, raw_red_mask, start_hint, end_hint, num_wp)
+        raw_wps, white_hits = _extract_open_band_centerline(
+            comp_mask, raw_red_mask, start_hint, end_hint, px2cm, spacing_cm, fallback_wp
+        )
         if len(raw_wps) >= 2:
             wps = _smooth_corners_within_band(
-                raw_wps, comp_mask, px2cm, closed=False, smooth_cm=smooth_cm, max_offset_cm=max_offset_cm
+                raw_wps,
+                comp_mask,
+                px2cm,
+                closed=False,
+                smooth_cm=smooth_cm,
+                max_offset_cm=max_offset_cm,
+                spacing_cm=spacing_cm,
             )
-            src_desc = f"white-line snap ({white_hits}/{num_wp})" if white_hits > 0 else "pruned medial chain"
-            notes.append(f"Theme 2 open track extracted ({len(wps)} pts, {src_desc}, corner_smooth={smooth_cm:.1f}cm)")
+            n_final = len(wps)
+            actual_ds_cm = (_polyline_length_px(wps, closed=False) * px2cm) / max(1, n_final - 1)
+            src_desc = f"white-line snap ({white_hits}/{len(raw_wps)})" if white_hits > 0 else "pruned medial chain"
+            notes.append(
+                f"Theme 2 open track extracted ({n_final} pts @ {actual_ds_cm:.2f}cm, "
+                f"{src_desc}, corner_smooth={smooth_cm:.1f}cm)"
+            )
         else:
             wps = np.array([[w_img * 0.78, h_img * 0.85], [w_img * 0.65, h_img * 0.18]], dtype=np.float64)
             notes.append("WARNING: S軌跡中線提取失敗，使用預設路徑。")
@@ -687,7 +744,7 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
             ],
             dtype=np.float64,
         )
-        wps = _resample_polyline(wps, num_wp, closed=False)
+        wps = _resample_by_spacing(wps, px2cm, spacing_cm, closed=False, fallback_num_points=fallback_wp)
         notes.append("WARNING: 未偵測到 Theme 2 紅色軌跡，使用預設路徑。")
 
     if zone_b_px is None:

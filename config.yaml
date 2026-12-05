@@ -163,7 +163,7 @@ vision_track:
   track_min_area_px: 1500
   loop_direction: "ccw"         # Theme 1 繞行方向："ccw" (逆時針) 或 "cw" (順時針)
   loop_start_position: "bottom" # Theme 1 起點位置："bottom" / "top" / "left" / "right" / "bottom_right" / "bottom_left"
-  num_waypoints: 180            # 重採樣路徑點數
+  waypoint_spacing_cm: 2.5      # 路徑重採樣固定點距 (cm)：依總長度自動決定點數，讓不同大小的軌跡維持一致物理尺度 (設 0 則改用 num_waypoints)
   laps: 1.0                     # Theme 1 繞行圈數
   corner_smooth_cm: 8.0         # 轉角圓滑化半徑 (cm)：0=完全貼緊尖直角；6~10=將直角圓滑成流暢過彎弧線以縮短時間
   corner_smooth_max_offset_cm: 4.5  # 轉角圓滑最大偏離中線公分數 (同時自動受限於紅線寬度，確保絕不飛出紅帶)
