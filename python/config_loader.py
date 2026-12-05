@@ -113,8 +113,8 @@ def resolve_video_source(cfg: Dict[str, Any]) -> str | int:
     src = cfg["project"].get("video_source", "camera")
     if isinstance(src, str) and src.lower() == "camera":
         return int(cfg["camera"].get("index", 0))
-    if isinstance(src, str) and src.lower() == "synthetic":
-        return "synthetic"
+    if isinstance(src, str) and src.lower().startswith("synthetic"):
+        return src.lower()
     p = Path(str(src))
     if not p.is_absolute():
         if p.exists():

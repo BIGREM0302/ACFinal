@@ -19,9 +19,10 @@ def load_full_frame(cfg: dict):
     src = resolve_video_source(cfg)
     max_w = int(cfg["camera"]["width"])
     max_h = int(cfg["camera"]["height"])
-    if src == "synthetic":
+    if isinstance(src, str) and src.lower().startswith("synthetic"):
         from track_extractor import generate_synthetic_wall
-        frame = generate_synthetic_wall(cfg["project"]["mode"], max_w, max_h)
+        shape = src if src.lower() != "synthetic" else cfg["project"]["mode"]
+        frame = generate_synthetic_wall(shape, max_w, max_h)
     elif isinstance(src, str) and Path(src).suffix.lower() in IMAGE_EXTS:
         frame = load_photo_resized(src, max_w, max_h)
     else:

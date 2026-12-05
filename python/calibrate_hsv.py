@@ -21,10 +21,11 @@ def open_hsv_source(cfg: dict):
     src = resolve_video_source(cfg)
     max_w = int(cfg["camera"]["width"])
     max_h = int(cfg["camera"]["height"])
-    if src == "synthetic":
+    if isinstance(src, str) and src.lower().startswith("synthetic"):
         from track_extractor import generate_synthetic_wall
+        shape = src if src.lower() != "synthetic" else cfg["project"]["mode"]
         static_img = apply_camera_transforms(
-            generate_synthetic_wall(cfg["project"]["mode"], max_w, max_h), cfg
+            generate_synthetic_wall(shape, max_w, max_h), cfg
         )
         return None, static_img, src
     if isinstance(src, str) and Path(src).suffix.lower() in IMAGE_EXTS:

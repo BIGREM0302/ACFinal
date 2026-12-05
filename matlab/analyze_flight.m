@@ -90,9 +90,17 @@ ess_rms_cm  = sqrt(mean(er_tr(tailStart:end).^2, 'omitnan'));
 rmse_all_cm = sqrt(mean(er_tr.^2, 'omitnan'));
 max_err_cm  = max(er_tr);
 
-% 若為圓形軌跡，另計算半徑追蹤響應 R(t) 與理想半徑 R_ideal=75cm 之 stepinfo 指標
-% (直接對應講義 p.6 的 Mp, ts, tr, ess 定義!)
-isCircle = contains(lower(char(D.mode)), 'circle');
+% 若閉迴路軌跡幾何上接近圓形（不再綁定檔名字串，支援通用 theme1 任意封閉形狀），
+% 則計算半徑追蹤響應 R(t) 與理想半徑之 stepinfo 指標 (直接對應講義 p.6 的 Mp, ts, tr, ess 定義!)
+isClosed = isfield(D, 'closed_loop') && double(D.closed_loop(1)) == 1;
+if isClosed && size(wps_cm, 1) >= 12
+    cx_w = mean(wps_cm(:,1));
+    cz_w = mean(wps_cm(:,2));
+    r_w = hypot(wps_cm(:,1) - cx_w, wps_cm(:,2) - cz_w);
+    isCircle = (mean(r_w) > 10) && (std(r_w) / mean(r_w) < 0.04);
+else
+    isCircle = contains(lower(char(D.mode)), 'circle');
+end
 if isCircle
     cx = mean(wps_cm(:,1));
     cz = mean(wps_cm(:,2));

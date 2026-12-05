@@ -6,7 +6,7 @@ from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
 from pid_controller import PIDFController, PIDFParams
-from track_extractor import SceneReference
+from track_extractor import SceneReference, normalize_mode
 
 
 class MissionPhase(IntEnum):
@@ -37,7 +37,7 @@ class MissionManager:
         self.cfg = cfg
         self.ref = ref
         self.px2cm = float(px2cm)
-        self.mode = str(cfg["project"]["mode"]).lower()
+        self.mode = normalize_mode(cfg["project"]["mode"])
 
         tcfg = cfg["vision_track"]
         self.lookahead_cm = float(tcfg.get("lookahead_cm", 6.0))

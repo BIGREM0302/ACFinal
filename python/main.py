@@ -18,7 +18,7 @@ from config_loader import load_config, open_camera_capture, resolve_video_source
 from hud_visualizer import render_hud
 from mission_manager import MissionManager, MissionPhase, PHASE_NAMES
 from tello_driver import SimulatedTelloDriver, TelloUDPDriver
-from track_extractor import LaserSpotDetector, extract_scene_reference, generate_synthetic_wall
+from track_extractor import LaserSpotDetector, extract_scene_reference, generate_synthetic_wall, normalize_mode
 from vision_tracker import DroneVisionTracker
 
 
@@ -144,7 +144,12 @@ def _synthetic_laser_target(
 def main() -> None:
     parser = argparse.ArgumentParser(description="NTUEE Automatic Control Final Project Runner")
     parser.add_argument("--config", default=None, help="Path to config.yaml")
-    parser.add_argument("--mode", default=None, choices=["theme1_circle", "theme1_square", "theme2_race"])
+    parser.add_argument(
+        "--mode",
+        default=None,
+        choices=["theme1", "theme2_race", "theme2", "theme1_circle", "theme1_square"],
+        help="Mission mode: 'theme1' (any closed loop) or 'theme2_race' (open S-track + laser). Legacy aliases supported.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Override config dry_run=true")
     parser.add_argument("--live", action="store_true", help="Override config dry_run=false")
     parser.add_argument("--video", default=None, help="Override video_source (e.g. 'synthetic' or .mp4 path)")
@@ -162,7 +167,9 @@ def main() -> None:
     if args.video:
         cfg["project"]["video_source"] = args.video
 
-    mode = str(cfg["project"]["mode"]).lower()
+    raw_mode = str(cfg["project"]["mode"]).lower()
+    mode = normalize_mode(raw_mode)
+    cfg["project"]["mode"] = mode
     dry_run = bool(cfg["project"]["dry_run"])
     px2cm = float(cfg["camera"]["px2cm"])
     roi = list(cfg["camera"].get("roi", [0, 0, 0, 0]))
@@ -177,7 +184,8 @@ def main() -> None:
 
     # 1. Initialize video source
     src = resolve_video_source(cfg)
-    use_synthetic = src == "synthetic"
+    use_synthetic = isinstance(src, str) and src.lower().startswith("synthetic")
+    synthetic_shape = src.lower() if (use_synthetic and src.lower() != "synthetic") else raw_mode
     static_photo_frame: Optional[np.ndarray] = None
     cap = None
     threaded_cam = None
@@ -220,7 +228,7 @@ def main() -> None:
     def read_base_frame() -> Tuple[bool, Optional[np.ndarray]]:
         if use_synthetic:
             return True, generate_synthetic_wall(
-                mode, int(cfg["camera"]["width"]), int(cfg["camera"]["height"])
+                synthetic_shape, int(cfg["camera"]["width"]), int(cfg["camera"]["height"])
             )
         if static_photo_frame is not None:
             frm = static_photo_frame.copy()

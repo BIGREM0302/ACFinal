@@ -48,6 +48,9 @@ def render_hud(
     if len(ref.waypoints_px) > 0:
         sp = tuple(np.round(ref.waypoints_px[0]).astype(int))
         cv2.circle(left, sp, 7, (0, 255, 0), -1)
+        if len(ref.waypoints_px) > 4:
+            dp = tuple(np.round(ref.waypoints_px[4]).astype(int))
+            cv2.arrowedLine(left, sp, dp, (0, 255, 255), 2, tipLength=0.35)
         cv2.putText(left, "START", (sp[0] + 8, sp[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
     # Theme 2 overlays

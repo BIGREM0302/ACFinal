@@ -12,10 +12,10 @@
 # ==============================================================================
 project:
   # 執行關卡模式：
-  #   "theme1_circle" : 主題 1 - 圓形軌跡循跡 (繞一圈後降落)
-  #   "theme1_square" : 主題 1 - 方形軌跡循跡 (繞一圈後降落)
-  #   "theme2_race"   : 主題 2 - 循跡(A->B) + 雷射導引(B->C) + 平台降落(D)
-  mode: "theme1_circle"
+  #   "theme1"      : 主題 1 - 任意封閉紅線軌跡循跡 (自動依相機畫面抽取圓形/方形/歪斜/自訂多邊形，繞一圈後降落)
+  #   "theme2_race" : 主題 2 - 開放 S 型循跡(A->B) + 雷射導引(B->C) + 平台降落(D)
+  #   (註：舊版別名 "theme1_circle" / "theme1_square" / "theme2" 仍相容，會自動對應至上述兩模式)
+  mode: "theme1"
 
   # 試飛/模擬開關：
   #   true  = 不連線真實無人機，使用 Lab1 系統鑑別模型在畫面上模擬無人機動態 (安全測試用)
@@ -145,7 +145,7 @@ vision_track:
   # 紅色軌跡 HSV 範圍 (OpenCV H: 0~179，紅色橫跨 0 附近與 170~179)
   # 若現場燈光偏暖/偏冷，請執行 python python/calibrate_hsv.py 微調
   red_hsv_low1: [0, 85, 70]
-  red_hsv_high1: [0, 255, 255]
+  red_hsv_high1: [10, 255, 255]
   red_hsv_low2: [165, 85, 70]
   red_hsv_high2: [179, 255, 255]
 
@@ -159,14 +159,14 @@ vision_track:
   black_s_max: 90
   black_min_area_px: 500
 
-  # 路徑抽取參數
+  # 路徑抽取參數 (Theme 1 通用任意封閉形狀 + Theme 2 開放路徑共用中線與轉角圓滑化)
   track_min_area_px: 1500
-  circle_direction: "ccw"       # "ccw" (逆時針) 或 "cw" (順時針)
-  circle_start_deg: 90.0        # 影像座標(y向下) 90度 = 底部起點 (H=50cm)
-  square_direction: "ccw"
-  square_start_corner: "bottom" # "bottom" / "bottom_right" / "bottom_left"
+  loop_direction: "ccw"         # Theme 1 繞行方向："ccw" (逆時針) 或 "cw" (順時針)
+  loop_start_position: "bottom" # Theme 1 起點位置："bottom" / "top" / "left" / "right" / "bottom_right" / "bottom_left"
   num_waypoints: 180            # 重採樣路徑點數
   laps: 1.0                     # Theme 1 繞行圈數
+  corner_smooth_cm: 8.0         # 轉角圓滑化半徑 (cm)：0=完全貼緊尖直角；6~10=將直角圓滑成流暢過彎弧線以縮短時間
+  corner_smooth_max_offset_cm: 4.5  # 轉角圓滑最大偏離中線公分數 (同時自動受限於紅線寬度，確保絕不飛出紅帶)
 
   # 前瞻追蹤與貼線煞車演算法 (Lookahead + Adaptive Slowdown)
   # 想要更貼線：縮小 lookahead_cm、降低 tangent_feedforward_rc、或縮小 error_slowdown_cm

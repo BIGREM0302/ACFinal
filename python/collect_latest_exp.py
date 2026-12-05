@@ -1,24 +1,34 @@
-"""Collect the latest complete live flight log for each of the 3 scenes into Final/latest_exp/."""
+"""Collect the latest complete live flight log for Theme 1 and Theme 2 into Final/latest_exp/."""
 
 import argparse
 import csv
 import math
 import shutil
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 import numpy as np
 
 FINAL_DIR = Path(__file__).resolve().parent.parent
 LOGS_DIR = FINAL_DIR / "logs"
 LATEST_DIR = FINAL_DIR / "latest_exp"
-MODES = ("theme1_circle", "theme1_square", "theme2_race")
+MODE_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("theme1", ("theme1", "theme1_circle", "theme1_square")),
+    ("theme2_race", ("theme2_race", "theme2")),
+)
 
 
-def _find_latest_run(mode: str, include_sim: bool = False) -> Optional[Path]:
-    """Return the newest valid run folder for `mode` containing data.csv and hud.mp4."""
-    candidates = sorted(LOGS_DIR.glob(f"*_{mode}_live"), key=lambda p: p.name, reverse=True)
+def _find_latest_run(mode_aliases: Tuple[str, ...], include_sim: bool = False) -> Optional[Path]:
+    """Return the newest valid run folder matching any alias in `mode_aliases`."""
+    candidates = []
+    for alias in mode_aliases:
+        candidates += list(LOGS_DIR.glob(f"*_{alias}_live"))
+    candidates.sort(key=lambda p: p.name, reverse=True)
     if include_sim:
-        candidates += sorted(LOGS_DIR.glob(f"*_{mode}_sim"), key=lambda p: p.name, reverse=True)
+        sim_cands = []
+        for alias in mode_aliases:
+            sim_cands += list(LOGS_DIR.glob(f"*_{alias}_sim"))
+        sim_cands.sort(key=lambda p: p.name, reverse=True)
+        candidates += sim_cands
     for d in candidates:
         if d.is_dir() and (d / "data.csv").exists() and (d / "hud.mp4").exists():
             return d
@@ -50,14 +60,14 @@ def collect(include_sim: bool = False) -> None:
     manifest_lines = [
         "# Latest Experiment Snapshots (`latest_exp/`)\n",
         "\n",
-        "自動由 `python/collect_latest_exp.py` 從 `logs/` 收集三種場景各自最新一筆完整飛行紀錄。\n",
+        "自動由 `python/collect_latest_exp.py` 從 `logs/` 收集 Theme 1（任意封閉軌跡）與 Theme 2（計時賽）各自最新一筆完整飛行紀錄。\n",
         "\n",
         "| 場景模式 | 來源紀錄資料夾 | 總時長 (s) | TRACKING RMSE (cm) | 執行階段 |\n",
         "| :--- | :--- | :---: | :---: | :--- |\n",
     ]
 
-    for mode in MODES:
-        src = _find_latest_run(mode, include_sim=include_sim)
+    for mode, aliases in MODE_SPECS:
+        src = _find_latest_run(aliases, include_sim=include_sim)
         dst = LATEST_DIR / mode
         if src is None:
             print(f"[Collect] 找不到 {mode} 的完整紀錄，略過。")
