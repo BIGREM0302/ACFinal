@@ -16,6 +16,10 @@ class BaseDroneDriver:
     def takeoff(self) -> bool:
         raise NotImplementedError
 
+    def takeoff_async(self, initial_up_cm: int = 0) -> None:
+        if self.takeoff() and initial_up_cm >= 20:
+            self.move_up(initial_up_cm)
+
     def land(self) -> bool:
         raise NotImplementedError
 
@@ -64,6 +68,8 @@ class TelloUDPDriver(BaseDroneDriver):
             "connected": False,
         }
         self.is_flying = False
+        self.takeoff_pending = False
+        self._takeoff_ok: Optional[bool] = None
 
     def connect(self) -> bool:
         # Check if PC has an IP on the Tello subnet (192.168.10.x) when using default IP
@@ -176,12 +182,31 @@ class TelloUDPDriver(BaseDroneDriver):
         print(f"[Tello] takeoff 回應：{resp}")
         return ok
 
+    def takeoff_async(self, initial_up_cm: int = 0) -> None:
+        """Send takeoff in background thread so camera tracking and HUD never freeze."""
+        if self.is_flying or self.takeoff_pending:
+            return
+        self.takeoff_pending = True
+        self._takeoff_ok = None
+
+        def _worker() -> None:
+            try:
+                ok = self.takeoff()
+                if ok and initial_up_cm >= 20:
+                    self.move_up(initial_up_cm)
+                self._takeoff_ok = ok
+            finally:
+                self.takeoff_pending = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def land(self) -> bool:
         self.send_rc(0, 0, 0, 0)
         time.sleep(0.05)
         print("[Tello] 發送 land 指令...")
         resp = self._send_command("land", wait_timeout=8.0)
         self.is_flying = False
+        self.takeoff_pending = False
         print(f"[Tello] land 回應：{resp}")
         return resp is not None and "ok" in resp.lower()
 
@@ -193,6 +218,7 @@ class TelloUDPDriver(BaseDroneDriver):
             except OSError:
                 pass
         self.is_flying = False
+        self.takeoff_pending = False
 
     def move_up(self, cm: int) -> bool:
         cm = int(max(20, min(500, cm)))
@@ -273,6 +299,8 @@ class SimulatedTelloDriver(BaseDroneDriver):
         self.x_cm = 0.0
         self.y_cm = 0.0
         self.is_flying = False
+        self.takeoff_pending = False
+        self._takeoff_ok: Optional[bool] = None
         self.last_rc = (0, 0, 0, 0)
         self.last_t = time.perf_counter()
 
@@ -285,16 +313,23 @@ class SimulatedTelloDriver(BaseDroneDriver):
 
     def takeoff(self) -> bool:
         self.is_flying = True
+        self.takeoff_pending = False
         self.last_t = time.perf_counter()
         return True
 
+    def takeoff_async(self, initial_up_cm: int = 0) -> None:
+        if self.takeoff() and initial_up_cm >= 20:
+            self.move_up(initial_up_cm)
+
     def land(self) -> bool:
         self.is_flying = False
+        self.takeoff_pending = False
         self.last_rc = (0, 0, 0, 0)
         return True
 
     def emergency(self) -> None:
         self.is_flying = False
+        self.takeoff_pending = False
         self.last_rc = (0, 0, 0, 0)
 
     def move_up(self, cm: int) -> bool:
@@ -350,3 +385,4 @@ class SimulatedTelloDriver(BaseDroneDriver):
 
     def close(self) -> None:
         self.is_flying = False
+        self.takeoff_pending = False

@@ -225,11 +225,15 @@ def main() -> None:
             if not cap.isOpened():
                 raise RuntimeError(f"無法開啟影片檔：{src}")
 
+    synthetic_base_frame: Optional[np.ndarray] = None
+    if use_synthetic:
+        synthetic_base_frame = generate_synthetic_wall(
+            synthetic_shape, int(cfg["camera"]["width"]), int(cfg["camera"]["height"])
+        )
+
     def read_base_frame() -> Tuple[bool, Optional[np.ndarray]]:
-        if use_synthetic:
-            return True, generate_synthetic_wall(
-                synthetic_shape, int(cfg["camera"]["width"]), int(cfg["camera"]["height"])
-            )
+        if synthetic_base_frame is not None:
+            return True, synthetic_base_frame.copy()
         if static_photo_frame is not None:
             frm = static_photo_frame.copy()
             if flip_h:
@@ -312,10 +316,9 @@ def main() -> None:
     save_hud = bool(cfg["logging"].get("save_video_hud", True))
 
     if bool(cfg["drone"].get("auto_takeoff_on_start", False)) or args.headless:
-        if driver.takeoff():
-            up_cm = int(cfg["drone"].get("initial_up_cm", 0))
-            if up_cm >= 20:
-                driver.move_up(up_cm)
+        up_cm = int(cfg["drone"].get("initial_up_cm", 0))
+        driver.takeoff_async(initial_up_cm=up_cm)
+        if driver.is_flying:
             mission.start_mission()
 
     records: List[Dict[str, Any]] = []
@@ -372,6 +375,10 @@ def main() -> None:
                 if mission.phase == MissionPhase.LASER_GUIDANCE
                 else None
             )
+
+            # Zero-latency handoff: start mission on the exact frame async takeoff finishes
+            if mission.phase == MissionPhase.WAIT_START and driver.is_flying:
+                mission.start_mission()
 
             # Control step (pass unsmoothed clean bbox size for depth-plane hold)
             raw_wh = det.raw_wh_px if (det.found and not det.coasting) else None
@@ -459,11 +466,12 @@ def main() -> None:
 
             if key == ord(" ") or key == 32:
                 if mission.phase == MissionPhase.WAIT_START:
-                    if driver.takeoff():
+                    if not getattr(driver, "takeoff_pending", False):
                         up_cm = int(cfg["drone"].get("initial_up_cm", 0))
-                        if up_cm >= 20:
-                            driver.move_up(up_cm)
-                        mission.start_mission()
+                        t_start = time.perf_counter()
+                        driver.takeoff_async(initial_up_cm=up_cm)
+                        if driver.is_flying:
+                            mission.start_mission()
                 else:
                     mission.force_next_phase()
             elif key in (ord("b"), ord("B")) and mission.phase == MissionPhase.WAIT_START:
@@ -487,7 +495,7 @@ def main() -> None:
 
             if mission.phase == MissionPhase.LANDED:
                 print("[Mission] 任務完成並已降落！")
-                time.sleep(0.5)
+                time.sleep(0.2)
                 break
 
             # Maintain loop rate

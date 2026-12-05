@@ -20,7 +20,7 @@ project:
   # 試飛/模擬開關：
   #   true  = 不連線真實無人機，使用 Lab1 系統鑑別模型在畫面上模擬無人機動態 (安全測試用)
   #   false = 連線真實 Tello 無人機 (192.168.10.1) 進行實際飛行
-  dry_run: false
+  dry_run: true
 
   # 影像來源：
   #   "camera"             = 使用外接 USB 攝影機 (實飛 / 現場預覽用)
@@ -38,12 +38,12 @@ drone:
   ip: "192.168.10.1"
   cmd_port: 8889
   state_port: 8890
-  control_rate_hz: 25.0         # 控制迴圈頻率 (Hz)，建議 20~30 Hz
+  control_rate_hz: 30.0         # 控制迴圈頻率 (Hz)，與 30 FPS 相機同步以降低按鍵與控制延遲
   cmd_timeout_s: 0.5            # UDP 指令逾時 (秒)
   min_battery_pct: 20           # 低於此電量拒絕起飛並警告
 
-  # 起飛與初始對位設定
-  takeoff_hover_s: 2.5          # takeoff 後穩定懸停秒數
+  # 起飛與初始對位設定 (比賽零延遲優化：非同步起飛完成即立刻接手控制)
+  takeoff_hover_s: 0.0          # 0.0 = takeoff 回傳 ok 後零等待立刻進入對位/循跡 (原 2.5s)
   initial_up_cm: 0              # 起飛後額外上升高度 (cm)，若起飛點太低可設 20~40
   auto_takeoff_on_start: false  # false = 按空白鍵(SPACE)起飛；true = 學完背景後自動起飛
 
@@ -64,8 +64,8 @@ drone:
 
   # RC 輸出限幅與抗靜摩擦 (Tello rc 範圍 -100 ~ +100)
   rc_limits:
-    max_x: 35                   # 水平最大 RC 輸出 (實飛初期建議 25~35，熟練可調至 50)
-    max_z: 40                   # 垂直最大 RC 輸出
+    max_x: 62                   # 水平最大 RC 輸出 (高速競賽版；實飛初次測試可先降為 35~45)
+    max_z: 75                   # 垂直最大 RC 輸出 (Z 軸阻尼高可給較大上限加速上下段)
     deadband_rc: 0              # 小於此 RC 值直接歸零
     min_effective_rc: 6         # 最小有效推力補償：當非零輸出時至少給到此值以克服風阻/死區 (0=關閉)
 
@@ -165,17 +165,24 @@ vision_track:
   loop_start_position: "bottom" # Theme 1 起點位置："bottom" / "top" / "left" / "right" / "bottom_right" / "bottom_left"
   waypoint_spacing_cm: 2.5      # 路徑重採樣固定點距 (cm)：依總長度自動決定點數，讓不同大小的軌跡維持一致物理尺度 (設 0 則改用 num_waypoints)
   laps: 1.0                     # Theme 1 繞行圈數
-  corner_smooth_cm: 8.0         # 轉角圓滑化半徑 (cm)：0=完全貼緊尖直角；6~10=將直角圓滑成流暢過彎弧線以縮短時間
+  corner_smooth_cm: 10.5        # 轉角圓滑化半徑 (cm)：0=完全貼緊尖直角；8~11=流暢過彎弧線以大幅縮短時間
   corner_smooth_max_offset_cm: 4.5  # 轉角圓滑最大偏離中線公分數 (同時自動受限於紅線寬度，確保絕不飛出紅帶)
 
-  # 前瞻追蹤與貼線煞車演算法 (Lookahead + Adaptive Slowdown)
-  # 想要更貼線：縮小 lookahead_cm、降低 tangent_feedforward_rc、或縮小 error_slowdown_cm
-  lookahead_cm: 6.0             # 建議 5~10 cm；太小會走走停停，太大會在彎道與轉角切西瓜
-  progress_search_window: 10    # 只往前搜尋最近 N 個路徑點，避免 Theme 2 S彎跳線
-  tangent_feedforward_rc: 8.0   # 沿路徑切線方向的巡航前饋力道 (0=純PID，8~15可加速繞圈)
-  error_slowdown_cm: 8.0        # 偏離中心線達此公分數時自動減速煞車，優先吸回白線！
-  corner_slowdown: 0.65         # 遇 90 度急轉彎自動減速比例 (0=不減速，0.6~0.8=轉角減速防甩尾)
-  finish_tolerance_cm: 16.0     # 到達終點/起點完成圈數判定半徑 (cm)
+  # 前瞻追蹤與貼線煞車演算法 (Lookahead + Phase-Lead Feedforward + Predictive Corner Slowdown)
+  # 想要更貼線：縮小 lookahead_cm、降低 tangent_feedforward_x/z_rc、或縮小 error_slowdown_cm
+  lookahead_cm: 7.5             # 前瞻追蹤距離 (cm)
+  progress_search_window: 16    # 局部搜尋視窗 (高速時放寬防卡點，程式內限制單幀最多前進 3 格防跳角)
+  tangent_feedforward_rc: 24.0  # 預設切線巡航前饋基準 (若未設分軸值則沿用此值)
+  tangent_feedforward_x_rc: 24.0  # 水平 X 軸切線前饋 (配合低阻尼 X 軸避免過彎甩出)
+  tangent_feedforward_z_rc: 40.0  # 垂直 Z 軸切線前饋 (善用高阻尼 Z 軸全力衝刺上下段)
+  ff_lead_x_s: 0.90             # X 軸相位超前前饋時間常數 (抵銷 Lab1 X 軸慣性延遲並於入彎主動反打煞車)
+  ff_lead_z_s: 0.20             # Z 軸相位超前前饋時間常數 (對應 Lab1 Z 軸快速響應)
+  ff_lead_tau_s: 0.14           # 相位超前微分低通濾波時間常數 (秒)，確保輸出平順不抖動
+  error_slowdown_cm: 8.0        # 偏離中心線達此公分數時自動減速煞車，優先吸回紅線！
+  corner_slowdown: 0.90         # 遇 90 度急轉彎自動減速比例 (配合提早預判，入彎急煞防甩尾)
+  corner_lookahead_cm: 42.0     # 提前預判彎道距離 (cm)：高速入彎前先減速
+  finish_brake_cm: 30.0         # 閉環終點前平滑降速距離 (cm)，避免衝過起點浪費降落對位時間
+  finish_tolerance_cm: 15.0     # 到達終點/起點完成圈數判定半徑 (cm)
 
   # Theme 2 藍方塊切換判定
   zone_b_reach_cm: 22.0         # 到達上方藍方塊 B 切換至雷射導引的距離門檻 (cm)
@@ -217,17 +224,17 @@ controller:
   # --- (A) 循跡飛行 PIDF (Theme 1 & Theme 2 A->B) ---
   track_pid:
     x:
-      kp: 0.50                  # 建議起始範圍 0.4 ~ 1.2 (RC / cm)；Lab1 X軸阻尼較低，Kp須搭配Kd
-      ki: 0.01                  # 消除穩態誤差 (位置系統本身含積分特性，Ki 小幅即可)
-      kd: 0.65                  # 抑制超越量與震盪 (太小會左右搖晃，太大會高頻抖動)
-      tf: 0.04                  # 微分濾波時間常數 Tf (秒)，即 N = 1/Tf = 25 rad/s
+      kp: 0.55                  # X 軸阻尼較低 (zeta=0.45)，維持適中 Kp 搭配高 Kd 防震盪
+      ki: 0.005                 # 小量積分消除穩態誤差而不造成過衝
+      kd: 0.88                  # 強化速度阻尼煞車，抑制高速過彎擺盪
+      tf: 0.035                 # 微分濾波時間常數 Tf (秒)
       integral_limit: 120.0     # Anti-windup 積分夾限
       error_deadband_cm: 1.0    # 誤差小於 1 cm 不積累微調，減少懸停抖動
     z:
-      kp: 1.40                  # 垂直軸阻尼高 (Lab1/Lab3 Z軸 zeta=0.8)，可給較高Kp讓高度緊貼軌跡
-      ki: 0.04
-      kd: 0.40
-      tf: 0.04
+      kp: 2.30                  # 垂直軸阻尼高 (zeta=0.80)，高 Kp 讓高度在高速下仍緊貼軌跡
+      ki: 0.03
+      kd: 0.50
+      tf: 0.035
       integral_limit: 120.0
       error_deadband_cm: 1.0
 
@@ -248,13 +255,13 @@ controller:
       integral_limit: 100.0
       error_deadband_cm: 1.5
 
-  # --- (C) 起飛後自動歸位到真正起點 (START) 再開始循跡 ---
+  # --- (C) 起飛後自動歸位到真正起點 (START) 再開始循跡 (零停頓直入模式) ---
   go_to_start:
-    enabled: true               # true = 起飛懸停後先飛回 waypoints[0] (START)，對準才開始繞行
-    kp_scale: 0.85              # 歸位時限幅比例，讓下降/橫移平穩不暴衝
-    tolerance_cm: 12.0          # 距離起點小於此半徑並穩定 hold_time_s 即進入 TRACKING
-    hold_time_s: 0.5
-    max_time_s: 8.0             # 最長等待歸位秒數 (超時即開始循跡避免耗電)
+    enabled: true               # true = 若起飛偏移則平順歸位；若已在起點容許範圍內則 0 秒直入 TRACKING
+    kp_scale: 0.55              # 歸位時限幅比例，讓起飛歸位平順絕不暴衝回彈
+    tolerance_cm: 14.0          # 距離起點小於此半徑立即銜接循跡
+    hold_time_s: 0.0            # 0.0 = 零停頓直入 (Touch-and-Go)，不浪費懸停秒數！
+    max_time_s: 4.0             # 最長等待歸位秒數 (超時即開始循跡)
 
   # --- (D) 前後深度平面維持 (利用乾淨 bbox 寬度變化回授控制 Pitch b 軸) ---
   depth_hold:
@@ -267,10 +274,10 @@ controller:
 
   # --- (E) 降落前對位收斂參數 ---
   landing_align:
-    kp_scale: 0.8
-    tolerance_cm: 10.0          # 對準目標誤差小於此值持續 hold_time_s 即執行降落
-    hold_time_s: 0.8
-    max_align_time_s: 5.0       # 超時直接降落避免電量耗盡
+    kp_scale: 0.85
+    tolerance_cm: 12.0          # 對準目標誤差小於此值持續 hold_time_s 即執行降落
+    hold_time_s: 0.20           # 快速確認穩定即降落 (原 0.8s)
+    max_align_time_s: 2.5       # 超時直接降落避免浪費秒數
 
 # ==============================================================================
 # 7. Lab 1 / Lab 3 模型與模擬器參數 [僅模擬用 SIM ONLY — dry_run: false 實飛時完全不讀取]
