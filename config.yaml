@@ -279,10 +279,10 @@ controller:
   depth_hold:
     enabled: true               # true = 自動維持在起飛懸停時的前後平面，防止靠牆或貼鏡頭
     ref_width_px: 0.0           # 0.0 = 起飛懸停期自動鎖定機身寬度中位數；亦可手動指定像素寬度
-    kp: 45.0                    # 比例增益：RC_b = kp * ((w_ema - w_ref) / w_ref)
-    deadband_ratio: 0.08        # ±8% 寬度變化內不輸出 pitch (免得微晃一直前後抽動)
-    max_rc: 10                  # 前後微調最大 RC 限幅 (建議 8~12，溫和拉回不干擾 X/Z 循跡)
-    width_ema_alpha: 0.12       # 機身寬度低通濾波係數 (越小越平滑抗雜訊)
+    kp: 90.0                    # 比例增益：RC_b = kp * ((w_ema - w_ref) / w_ref) (經 3D 模擬實測調校)
+    deadband_ratio: 0.04        # ±4% 寬度變化內不輸出 pitch (避開 ±2px 雜訊，超過 ~9cm 即刻拉回)
+    max_rc: 14                  # 前後微調最大 RC 限幅 (足以抵抗 10~15 cm/s 空調氣流，不干擾 X/Z 循跡)
+    width_ema_alpha: 0.18       # 機身寬度低通濾波係數 (兼顧反應速度與抗雜訊)
 
   # --- (E) 降落前對位收斂參數 ---
   landing_align:
@@ -308,9 +308,12 @@ lab1_lab3_reference:
   lab3_Cy: {kp: 18.2935, ki: 19.3111, kd: 3.9556, tf: 0.0005377}
   lab3_Cz: {kp: 2.7718, ki: 5.4703, kd: 0.3489, tf: 0.0016}
 
-  # Python dry_run 模式下的虛擬無人機物理映射 (RC -> cm/s^2 或速度動態)
+  # Python dry_run 模式下的虛擬無人機物理映射 (RC -> cm/s 速度動態 + 3D 前後深度擾動)
   sim_rc_to_vel_cm_s: 1.4
   sim_noise_cm: 0.4
+  sim_depth_disturbance_enabled: true   # true = 模擬前後氣流漂移與針孔透視 bbox 縮放，實測 Y 軸 depth_hold！
+  sim_depth_ref_cm: 220.0               # 模擬相機到飛行平面的基準距離 (cm)
+  sim_depth_wind_cm_s: 10.0             # 模擬持續定向前後漂移風速 (cm/s，含 ±25% 小陣風；+往牆吹 / -往鏡頭吹；0=關閉)
 
 # ==============================================================================
 # 8. 電腦同步顯示 HUD 與存檔開關 [共用 — 實飛若嫌卡頓可關 save_video_raw]

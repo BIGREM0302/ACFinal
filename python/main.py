@@ -97,16 +97,26 @@ def _apply_roi(frame: np.ndarray, roi: List[int]) -> np.ndarray:
     return frame
 
 
-def _draw_virtual_drone(frame: np.ndarray, x_px: float, y_px: float) -> None:
-    """Draw a dark quadrotor silhouette on frame for dry_run vision testing."""
+def _draw_virtual_drone(frame: np.ndarray, x_px: float, y_px: float, scale: float = 1.0) -> None:
+    """Draw a dark quadrotor silhouette scaled by 3D pinhole perspective factor (D_ref / D_now)."""
+    s = max(0.55, min(1.65, float(scale)))
     cx, cy = int(round(x_px)), int(round(y_px))
     body_col = (28, 30, 34)
-    cv2.line(frame, (cx - 22, cy - 14), (cx + 22, cy + 14), body_col, 5)
-    cv2.line(frame, (cx - 22, cy + 14), (cx + 22, cy - 14), body_col, 5)
-    for dx, dy in [(-22, -14), (22, -14), (-22, 14), (22, 14)]:
-        cv2.circle(frame, (cx + dx, cy + dy), 11, (45, 45, 50), 2)
-    cv2.rectangle(frame, (cx - 10, cy - 12), (cx + 10, cy + 12), (25, 25, 28), -1)
-    cv2.circle(frame, (cx, cy - 10), 4, (0, 220, 255), -1)
+    ax = max(8, int(round(22 * s)))
+    ay = max(6, int(round(14 * s)))
+    pr = max(4, int(round(11 * s)))
+    bx = max(4, int(round(10 * s)))
+    by = max(5, int(round(12 * s)))
+    arm_th = max(2, int(round(5 * s)))
+    prop_th = max(1, int(round(2 * s)))
+    led_r = max(2, int(round(4 * s)))
+
+    cv2.line(frame, (cx - ax, cy - ay), (cx + ax, cy + ay), body_col, arm_th)
+    cv2.line(frame, (cx - ax, cy + ay), (cx + ax, cy - ay), body_col, arm_th)
+    for dx, dy in [(-ax, -ay), (ax, -ay), (-ax, ay), (ax, ay)]:
+        cv2.circle(frame, (cx + dx, cy + dy), pr, (45, 45, 50), prop_th)
+    cv2.rectangle(frame, (cx - bx, cy - by), (cx + bx, cy + by), (25, 25, 28), -1)
+    cv2.circle(frame, (cx, cy - max(4, int(round(10 * s)))), led_r, (0, 220, 255), -1)
 
 
 def _draw_virtual_laser(frame: np.ndarray, x_px: float, y_px: float, color: str) -> None:
@@ -448,7 +458,11 @@ def main() -> None:
             # Inject virtual drone/laser into synthetic/photo/dry-run live-camera image (skip for pre-recorded .mp4 replay)
             if isinstance(driver, SimulatedTelloDriver) and driver.is_flying and (use_synthetic or is_live_cam or static_photo_frame is not None):
                 sim_x_cm, sim_y_cm = driver.step_physics()
-                _draw_virtual_drone(frame, sim_x_cm / px2cm, sim_y_cm / px2cm)
+                depth_scale = driver.get_depth_scale()
+                fh_s, fw_s = frame.shape[:2]
+                proj_x = (fw_s * 0.5) + (sim_x_cm / px2cm - fw_s * 0.5) * depth_scale
+                proj_y = (fh_s * 0.5) + (sim_y_cm / px2cm - fh_s * 0.5) * depth_scale
+                _draw_virtual_drone(frame, proj_x, proj_y, scale=depth_scale)
                 if mission.phase == MissionPhase.LASER_GUIDANCE:
                     if laser_phase_t0 is None:
                         laser_phase_t0 = elapsed
@@ -553,6 +567,7 @@ def main() -> None:
                         "bbox_w_px": det.bbox_px[2] if det.bbox_px else math.nan,
                         "bbox_h_px": det.bbox_px[3] if det.bbox_px else math.nan,
                         "depth_ref_w_px": step_out["depth_ref_w_px"] if step_out.get("depth_ref_w_px") else math.nan,
+                        "sim_depth_cm": drone_state.get("depth_cm", math.nan),
                         "bat": drone_state.get("bat", 0),
                         "h_cm": drone_state.get("h", 0),
                     }

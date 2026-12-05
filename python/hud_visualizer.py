@@ -134,7 +134,15 @@ def render_hud(
     spd_cm = float(np.hypot(det.velocity_px_s[0], det.velocity_px_s[1]) * px2cm)
     dw = step_out.get("depth_w_px")
     dref = step_out.get("depth_ref_w_px")
-    depth_str = f"{dw:4.1f}/{dref:4.1f}px" if (dw is not None and dref is not None) else "--/-- px"
+    sim_d = drone_state.get("depth_cm")
+    sim_dref = drone_state.get("depth_ref_cm")
+    if sim_d is not None and sim_dref is not None:
+        w_str = f"{dw:4.1f}/{dref:4.1f}px" if (dw is not None and dref is not None) else "--/--px"
+        d_err = float(sim_d) - float(sim_dref)
+        depth_disp = f"W:{w_str} Y:{float(sim_d):3.0f}({d_err:+3.0f})cm"
+    else:
+        w_str = f"{dw:4.1f}/{dref:4.1f}px" if (dw is not None and dref is not None) else "--/-- px"
+        depth_disp = f"Depth W: {w_str}"
     spd_pct = int(round(float(step_out.get("speed_scale", 1.0)) * 100))
     ffx_v = float(step_out.get("ff_x_rc", 0.0))
     ffz_v = float(step_out.get("ff_z_rc", 0.0))
@@ -144,14 +152,14 @@ def render_hud(
         (f"Drone Pos : {pos_str}", (235, 235, 235)),
         (f"Speed     : {spd_cm:5.1f} cm/s  | Bat: {drone_state.get('bat', '--')}%  H: {drone_state.get('h', '--')}cm", (235, 235, 235)),
         (f"Error X/Z : ex={step_out['err_x_cm']:+6.2f} cm   ez={step_out['err_z_cm']:+6.2f} cm", (235, 235, 235)),
-        (f"Path Err  : {step_out['err_radial_cm']:6.2f} cm  | Depth W: {depth_str}", (235, 235, 235)),
+        (f"Path Err  : {step_out['err_radial_cm']:5.2f}cm | {depth_disp}", (235, 235, 235)),
         (
             f"Speed Cfg : {spd_pct:3d}% | ff={ffx_v:4.1f}/{ffz_v:4.1f}  max={mxx_v:2d}/{mxz_v:2d}",
             (0, 235, 255) if phase == MissionPhase.WAIT_START else (180, 240, 180),
         ),
     ]
     for i, (txt, col) in enumerate(lines):
-        cv2.putText(right, txt, (14, y0 + i * 23), cv2.FONT_HERSHEY_SIMPLEX, 0.50, col, 1)
+        cv2.putText(right, txt, (14, y0 + i * 23), cv2.FONT_HERSHEY_SIMPLEX, 0.47, col, 1)
 
     rc = step_out["rc"]
     by = y0 + 122

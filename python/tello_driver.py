@@ -286,15 +286,23 @@ class SimulatedTelloDriver(BaseDroneDriver):
     def __init__(self, cfg: Dict[str, Any]):
         self.cfg = cfg
         ref = cfg["lab1_lab3_reference"]
-        gx_num = ref["Gx_num"]
         gx_den = ref["Gx_den"]
-        gz_num = ref["Gz_num"]
+        gy_den = ref.get("Gy_den", [1.0, 2.4, 4.0])
         gz_den = ref["Gz_den"]
         # Normalized velocity response G(s) with unit DC gain: G_norm(s) = G(s) / G(0)
         self.vx_filter = _SecondOrderPlant(gx_den[2], gx_den[1], gx_den[2])
+        self.vy_filter = _SecondOrderPlant(gy_den[2], gy_den[1], gy_den[2])
         self.vz_filter = _SecondOrderPlant(gz_den[2], gz_den[1], gz_den[2])
         self.rc_to_vel = float(ref.get("sim_rc_to_vel_cm_s", 1.4))
         self.noise_cm = float(ref.get("sim_noise_cm", 0.3))
+
+        # 3D depth-axis (Y) drift simulation for testing monocular bbox-width depth_hold
+        self.depth_disturb_enabled = bool(ref.get("sim_depth_disturbance_enabled", False))
+        self.depth_ref_cm = float(ref.get("sim_depth_ref_cm", 220.0))
+        self.depth_wind_cm_s = float(ref.get("sim_depth_wind_cm_s", 10.0))
+        self.depth_cm = self.depth_ref_cm
+        self._depth_gust = 0.0
+        self._flight_elapsed_s = 0.0
 
         self.x_cm = 0.0
         self.y_cm = 0.0
@@ -314,6 +322,11 @@ class SimulatedTelloDriver(BaseDroneDriver):
     def takeoff(self) -> bool:
         self.is_flying = True
         self.takeoff_pending = False
+        self.depth_cm = self.depth_ref_cm
+        self._depth_gust = 0.0
+        self._flight_elapsed_s = 0.0
+        self.vy_filter.y = 0.0
+        self.vy_filter.dy = 0.0
         self.last_t = time.perf_counter()
         return True
 
@@ -344,14 +357,21 @@ class SimulatedTelloDriver(BaseDroneDriver):
             int(max(-100, min(100, round(d)))),
         )
 
+    def get_depth_scale(self) -> float:
+        """Return pinhole perspective scale factor (D_ref / D_current): >1 closer to camera, <1 closer to wall."""
+        if not self.depth_disturb_enabled:
+            return 1.0
+        return float(max(0.65, min(1.55, self.depth_ref_cm / max(80.0, self.depth_cm))))
+
     def step_physics(self) -> Tuple[float, float]:
-        """Advance simulated drone position in image-plane cm coordinates (x right, y down)."""
+        """Advance simulated 3D drone position (X right, Z down on image plane, Y depth from camera)."""
         now = time.perf_counter()
         dt = min(0.1, max(1e-3, now - self.last_t))
         self.last_t = now
         if not self.is_flying:
             return self.x_cm, self.y_cm
 
+        self._flight_elapsed_s += dt
         axis_map = self.cfg["drone"]["axis_mapping"]
         a, b, c, _ = self.last_rc
         rc_x = a if axis_map["x_channel"] == "roll" else b
@@ -360,10 +380,26 @@ class SimulatedTelloDriver(BaseDroneDriver):
 
         # Pass RC commands through Lab 1 2nd-order velocity dynamics
         vx = self.vx_filter.step(rc_x * self.rc_to_vel, dt)
-        vy = self.vz_filter.step(rc_z * self.rc_to_vel, dt)
+        vz = self.vz_filter.step(rc_z * self.rc_to_vel, dt)
 
         self.x_cm += vx * dt
-        self.y_cm += vy * dt
+        self.y_cm += vz * dt
+
+        # Simulate Y-axis depth drift & Lab 1 Gy(s) pitch response (+rc_y moves toward wall -> increases depth_cm)
+        if self.depth_disturb_enabled:
+            rc_y = (b * int(axis_map.get("y_sign", 1))) if axis_map["x_channel"] != "pitch" else 0.0
+            vy_cmd = self.vy_filter.step(rc_y * self.rc_to_vel, dt)
+            # Ramp in continuous directional drift + small gusts after 0.35s so takeoff reference locks cleanly
+            wind_cm_s = 0.0
+            if abs(self.depth_wind_cm_s) > 0.0 and self._flight_elapsed_s > 0.35:
+                t_w = self._flight_elapsed_s - 0.35
+                ramp = min(1.0, t_w / 0.8)
+                w_mag = abs(self.depth_wind_cm_s)
+                gust_lim = 0.25 * w_mag
+                self._depth_gust = 0.90 * self._depth_gust + float(np.random.normal(0.0, 0.15 * w_mag))
+                self._depth_gust = max(-gust_lim, min(gust_lim, self._depth_gust))
+                wind_cm_s = ramp * (self.depth_wind_cm_s + self._depth_gust)
+            self.depth_cm = float(max(110.0, min(330.0, self.depth_cm + (vy_cmd + wind_cm_s) * dt)))
 
         noisy_x = self.x_cm + float(np.random.normal(0.0, self.noise_cm))
         noisy_y = self.y_cm + float(np.random.normal(0.0, self.noise_cm))
@@ -378,8 +414,10 @@ class SimulatedTelloDriver(BaseDroneDriver):
             "roll": 0,
             "yaw": 0,
             "vgx": int(self.vx_filter.y / 10.0),
-            "vgy": 0,
+            "vgy": int(self.vy_filter.y / 10.0),
             "vgz": int(self.vz_filter.y / 10.0),
+            "depth_cm": round(self.depth_cm, 1),
+            "depth_ref_cm": round(self.depth_ref_cm, 1),
             "connected": True,
         }
 
