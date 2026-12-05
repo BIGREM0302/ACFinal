@@ -135,40 +135,58 @@ def render_hud(
     dw = step_out.get("depth_w_px")
     dref = step_out.get("depth_ref_w_px")
     depth_str = f"{dw:4.1f}/{dref:4.1f}px" if (dw is not None and dref is not None) else "--/-- px"
+    spd_pct = int(round(float(step_out.get("speed_scale", 1.0)) * 100))
+    ffx_v = float(step_out.get("ff_x_rc", 0.0))
+    ffz_v = float(step_out.get("ff_z_rc", 0.0))
+    mxx_v = int(step_out.get("max_x_rc", 0))
+    mxz_v = int(step_out.get("max_z_rc", 0))
     lines = [
-        f"Drone Pos : {pos_str}",
-        f"Speed     : {spd_cm:5.1f} cm/s  | Bat: {drone_state.get('bat', '--')}%  H: {drone_state.get('h', '--')}cm",
-        f"Error X/Z : ex={step_out['err_x_cm']:+6.2f} cm   ez={step_out['err_z_cm']:+6.2f} cm",
-        f"Path Err  : {step_out['err_radial_cm']:6.2f} cm  | Depth W: {depth_str}",
+        (f"Drone Pos : {pos_str}", (235, 235, 235)),
+        (f"Speed     : {spd_cm:5.1f} cm/s  | Bat: {drone_state.get('bat', '--')}%  H: {drone_state.get('h', '--')}cm", (235, 235, 235)),
+        (f"Error X/Z : ex={step_out['err_x_cm']:+6.2f} cm   ez={step_out['err_z_cm']:+6.2f} cm", (235, 235, 235)),
+        (f"Path Err  : {step_out['err_radial_cm']:6.2f} cm  | Depth W: {depth_str}", (235, 235, 235)),
+        (
+            f"Speed Cfg : {spd_pct:3d}% | ff={ffx_v:4.1f}/{ffz_v:4.1f}  max={mxx_v:2d}/{mxz_v:2d}",
+            (0, 235, 255) if phase == MissionPhase.WAIT_START else (180, 240, 180),
+        ),
     ]
-    for i, txt in enumerate(lines):
-        cv2.putText(right, txt, (14, y0 + i * 26), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (235, 235, 235), 1)
+    for i, (txt, col) in enumerate(lines):
+        cv2.putText(right, txt, (14, y0 + i * 23), cv2.FONT_HERSHEY_SIMPLEX, 0.50, col, 1)
 
     rc = step_out["rc"]
-    by = y0 + 115
+    by = y0 + 122
     _draw_rc_bar(right, 14, by, panel_w - 28, 18, rc[0], "RC a (Roll)")
     _draw_rc_bar(right, 14, by + 26, panel_w - 28, 18, rc[1], "RC b (Ptch)")
     _draw_rc_bar(right, 14, by + 52, panel_w - 28, 18, rc[2], "RC c (Thrt)")
     _draw_rc_bar(right, 14, by + 78, panel_w - 28, 18, rc[3], "RC d (Yaw )")
 
     # Controls legend
-    ky = h - 55
-    cv2.line(right, (10, ky - 10), (panel_w - 10, ky - 10), (70, 70, 70), 1)
+    ky = h - 70
+    cv2.line(right, (10, ky - 8), (panel_w - 10, ky - 8), (70, 70, 70), 1)
     cv2.putText(
         right,
-        "Keys: [SPACE] Takeoff / Next Phase | [L] Land | [B] Relearn BG",
+        "Keys: [SPACE] Takeoff/Next | [C] Auto-Calib | [B] BG | [L] Land",
         (12, ky + 10),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.42,
+        0.41,
         (180, 220, 255),
         1,
     )
     cv2.putText(
         right,
-        "      [E] Emergency Cut Motors   | [Q / ESC] Land & Exit",
-        (12, ky + 32),
+        "      [ [ / ] ] Speed -10%/+10% (WAIT_START) | [0] Reset 100%",
+        (12, ky + 30),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.42,
+        0.41,
+        (140, 245, 255),
+        1,
+    )
+    cv2.putText(
+        right,
+        "      [E] Emergency Cut Motors   | [Q / ESC] Land & Exit",
+        (12, ky + 50),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.41,
         (180, 220, 255),
         1,
     )

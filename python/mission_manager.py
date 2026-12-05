@@ -5,7 +5,7 @@ import math
 from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
-from pid_controller import PIDFController, PIDFParams
+from pid_controller import BiquadCompensator, PIDFController, PIDFParams
 from track_extractor import SceneReference, normalize_mode
 
 
@@ -51,6 +51,7 @@ class MissionManager:
         self.error_slowdown_cm = float(tcfg.get("error_slowdown_cm", 8.0))
         self.corner_slowdown = float(tcfg.get("corner_slowdown", 0.6))
         self.corner_lookahead_cm = float(tcfg.get("corner_lookahead_cm", 24.0))
+        self.corner_brake_gain = float(tcfg.get("corner_brake_gain", 0.0))
         self.finish_brake_cm = float(tcfg.get("finish_brake_cm", 24.0))
         self.finish_tol_cm = float(tcfg.get("finish_tolerance_cm", 16.0))
         self.laps = float(tcfg.get("laps", 1.0))
@@ -63,6 +64,7 @@ class MissionManager:
         self.pid_track_z = PIDFController(PIDFParams.from_dict(ccfg["track_pid"]["z"]))
         self.pid_laser_x = PIDFController(PIDFParams.from_dict(ccfg["laser_pid"]["x"]))
         self.pid_laser_z = PIDFController(PIDFParams.from_dict(ccfg["laser_pid"]["z"]))
+        self.x_damper = BiquadCompensator.from_dict(ccfg.get("x_damping_filter"))
 
         gcfg = ccfg.get("go_to_start", {})
         self.goto_start_enabled = bool(gcfg.get("enabled", True))
@@ -90,6 +92,14 @@ class MissionManager:
         self.axis_map = dcfg["axis_mapping"]
         self.rc_limits = dcfg["rc_limits"]
 
+        # Store startup baseline speed parameters so live HUD scaling never accumulates rounding drift
+        self._base_ff_rc = self.ff_rc
+        self._base_ff_x_rc = self.ff_x_rc
+        self._base_ff_z_rc = self.ff_z_rc
+        self._base_max_x = float(self.rc_limits["max_x"])
+        self._base_max_z = float(self.rc_limits["max_z"])
+        self.speed_scale = 1.0
+
         self.phase = MissionPhase.WAIT_START
         self.phase_elapsed_s = 0.0
         self.wp_idx = 0
@@ -107,9 +117,13 @@ class MissionManager:
         self._ff_prev_x = 0.0
         self._ff_prev_z = 0.0
         self._ff_init = False
+        self._prev_drone_x_cm: Optional[float] = None
+        self._vx_est_cm_s = 0.0
 
         self.waypoints_px = ref.waypoints_px
         self.num_wp = len(self.waypoints_px)
+        self._corner_span = 8
+        self._cos_wp = self._precompute_macro_curvature(self._corner_span)
 
     def start_mission(self) -> None:
         if self.takeoff_hover_s <= 0.0:
@@ -128,11 +142,14 @@ class MissionManager:
         self.pid_track_z.reset()
         self.pid_laser_x.reset()
         self.pid_laser_z.reset()
+        self.x_damper.reset()
         self._ff_x_filt = 0.0
         self._ff_z_filt = 0.0
         self._ff_prev_x = 0.0
         self._ff_prev_z = 0.0
         self._ff_init = False
+        self._prev_drone_x_cm = None
+        self._vx_est_cm_s = 0.0
 
     def force_next_phase(self) -> None:
         """Manual operator override (e.g., Spacebar) to advance phase."""
@@ -167,6 +184,24 @@ class MissionManager:
     def trigger_land(self) -> None:
         self.phase = MissionPhase.LANDED
         self.phase_elapsed_s = 0.0
+
+    def set_speed_scale(self, scale: float) -> Tuple[float, float, int, int]:
+        """Scale feedforward and max RC limits relative to startup config (for pre-flight HUD tuning)."""
+        self.speed_scale = round(max(0.40, min(1.30, float(scale))), 2)
+        self.ff_rc = round(self._base_ff_rc * self.speed_scale, 2)
+        self.ff_x_rc = round(self._base_ff_x_rc * self.speed_scale, 2)
+        self.ff_z_rc = round(self._base_ff_z_rc * self.speed_scale, 2)
+        new_max_x = int(max(15, min(100, round(self._base_max_x * self.speed_scale))))
+        new_max_z = int(max(15, min(100, round(self._base_max_z * self.speed_scale))))
+        self.rc_limits["max_x"] = new_max_x
+        self.rc_limits["max_z"] = new_max_z
+        # Sync back into cfg so run_dir/config.yaml records the exact effective flight settings
+        self.cfg["vision_track"]["tangent_feedforward_rc"] = self.ff_rc
+        self.cfg["vision_track"]["tangent_feedforward_x_rc"] = self.ff_x_rc
+        self.cfg["vision_track"]["tangent_feedforward_z_rc"] = self.ff_z_rc
+        self.cfg["drone"]["rc_limits"]["max_x"] = new_max_x
+        self.cfg["drone"]["rc_limits"]["max_z"] = new_max_z
+        return self.ff_x_rc, self.ff_z_rc, new_max_x, new_max_z
 
     def _update_depth_observation(self, raw_wh_px: Optional[Tuple[float, float]], collect_ref: bool) -> None:
         """Update smoothed drone bbox width and optionally collect takeoff-plane reference samples."""
@@ -218,8 +253,26 @@ class MissionManager:
         d = hold_yaw
         return a, b, c, d
 
-    def _update_waypoint_progress(self, drone_px: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        """Find nearest waypoint along local window and compute lookahead target, tangent, and turn sharpness."""
+    def _precompute_macro_curvature(self, span: int) -> np.ndarray:
+        """Precompute macro turning cosine across +-span waypoints (~20cm) to detect rounded 90deg corners."""
+        n = self.num_wp
+        cos_wp = np.ones(n, dtype=np.float64)
+        if n < 2 * span + 1:
+            return cos_wp
+        for i in range(n):
+            i_prev = (i - span) % n if self.ref.closed_loop else max(0, i - span)
+            i_next = (i + span) % n if self.ref.closed_loop else min(n - 1, i + span)
+            v_in = self.waypoints_px[i] - self.waypoints_px[i_prev]
+            v_out = self.waypoints_px[i_next] - self.waypoints_px[i]
+            ni, no = float(np.linalg.norm(v_in)), float(np.linalg.norm(v_out))
+            if ni > 1e-6 and no > 1e-6:
+                cos_wp[i] = max(0.0, min(1.0, float(np.dot(v_in, v_out) / (ni * no))))
+        return cos_wp
+
+    def _update_waypoint_progress(
+        self, drone_px: Tuple[float, float]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float]:
+        """Find nearest waypoint along local window and compute lookahead target, tangent, and corner metrics."""
         d_arr = np.array(drone_px, dtype=np.float64)
         n = self.num_wp
         if self.ref.closed_loop:
@@ -247,31 +300,40 @@ class MissionManager:
                 self.progress_steps += capped_delta
                 self.wp_idx += capped_delta
 
-        nearest_px = self.waypoints_px[self.wp_idx]
-
-        # Advance along waypoints by lookahead_cm
-        lookahead_px = self.lookahead_cm / self.px2cm
-        accum = 0.0
-        tgt_idx = self.wp_idx
-        steps = 0
-        while accum < lookahead_px and steps < n - 1:
-            nxt = (tgt_idx + 1) % n if self.ref.closed_loop else min(n - 1, tgt_idx + 1)
-            if nxt == tgt_idx:
-                break
-            accum += float(np.linalg.norm(self.waypoints_px[nxt] - self.waypoints_px[tgt_idx]))
-            tgt_idx = nxt
-            steps += 1
-        target_px = self.waypoints_px[tgt_idx]
-
-        # Predictive corner curvature scan along upcoming corner_lookahead_cm (0=sharp 90deg, 1=straight)
+        # Project drone position continuously onto the adjacent polyline segments to eliminate 2.5cm staircase jumps
         def _wp(idx: int) -> np.ndarray:
             return self.waypoints_px[idx % n] if self.ref.closed_loop else self.waypoints_px[max(0, min(n - 1, idx))]
 
+        best_proj = self.waypoints_px[self.wp_idx].copy()
+        best_dist2 = float("inf")
+        seg_start_idx = self.wp_idx
+        seg_candidates = [self.wp_idx - 1, self.wp_idx]
+        for s_idx in seg_candidates:
+            if not self.ref.closed_loop and (s_idx < 0 or s_idx >= n - 1):
+                continue
+            p0 = _wp(s_idx)
+            p1 = _wp(s_idx + 1)
+            seg_v = p1 - p0
+            seg_len2 = float(np.dot(seg_v, seg_v))
+            t_proj = max(0.0, min(1.0, float(np.dot(d_arr - p0, seg_v) / seg_len2))) if seg_len2 > 1e-9 else 0.0
+            proj = p0 + t_proj * seg_v
+            d2 = float(np.dot(d_arr - proj, d_arr - proj))
+            if d2 < best_dist2:
+                best_dist2 = d2
+                best_proj = proj
+                seg_start_idx = s_idx % n if self.ref.closed_loop else s_idx
+
+        nearest_px = best_proj
+
+        # Scan upcoming macro corner sharpness along corner_lookahead_cm (distinguishes 90deg corners from circles)
         corner_la_px = self.corner_lookahead_cm / self.px2cm
         scan_accum = 0.0
         scan_idx = self.wp_idx
         scan_steps = 0
         cos_turn = 1.0
+        min_macro_cos = 1.0
+        dist_to_corner_cm = 999.0
+        corner_idx = self.wp_idx
         while True:
             v_in = _wp(scan_idx) - _wp(scan_idx - 4)
             v_out = _wp(scan_idx + 4) - _wp(scan_idx)
@@ -280,6 +342,11 @@ class MissionManager:
                 c_val = max(0.0, min(1.0, float(np.dot(v_in, v_out) / (n_in * n_out))))
                 if c_val < cos_turn:
                     cos_turn = c_val
+            mc = float(self._cos_wp[scan_idx])
+            if mc < min_macro_cos:
+                min_macro_cos = mc
+                dist_to_corner_cm = scan_accum * self.px2cm
+                corner_idx = scan_idx
             if scan_accum >= corner_la_px or scan_steps >= n - 1:
                 break
             nxt = (scan_idx + 1) % n if self.ref.closed_loop else min(n - 1, scan_idx + 1)
@@ -289,6 +356,39 @@ class MissionManager:
             scan_idx = nxt
             scan_steps += 1
 
+        # Sharpness = 0 for circles (macro cos ~0.96), approaches 1.0 for 90deg corners (macro cos ~0.0)
+        sharpness = max(0.0, (0.75 - min_macro_cos) / 0.75)
+        vert_exit = 0.0
+        if sharpness > 0.2:
+            v_exit = _wp(corner_idx + self._corner_span) - _wp(corner_idx)
+            vn = float(np.linalg.norm(v_exit))
+            if vn > 1e-6:
+                ux_exit = abs(float(v_exit[0]) / vn)
+                vert_exit = max(0.0, 1.0 - ux_exit * 2.0)
+
+        # Dynamically tighten lookahead inside sharp corners so P-term doesn't pull drone into the corner wall
+        eff_lookahead_cm = self.lookahead_cm * max(0.45, 1.0 - 0.55 * sharpness)
+        lookahead_px = eff_lookahead_cm / self.px2cm
+        rem_px = lookahead_px
+        cur_pt = nearest_px
+        cur_idx = seg_start_idx
+        target_px = nearest_px
+        steps = 0
+        while steps < n:
+            nxt_idx = (cur_idx + 1) % n if self.ref.closed_loop else min(n - 1, cur_idx + 1)
+            nxt_pt = self.waypoints_px[nxt_idx]
+            seg_len = float(np.linalg.norm(nxt_pt - cur_pt))
+            if seg_len >= rem_px and seg_len > 1e-6:
+                target_px = cur_pt + (rem_px / seg_len) * (nxt_pt - cur_pt)
+                break
+            rem_px -= seg_len
+            cur_pt = nxt_pt
+            target_px = nxt_pt
+            if nxt_idx == cur_idx:
+                break
+            cur_idx = nxt_idx
+            steps += 1
+
         # Lookahead chord tangent: rotates smoothly into corners as soon as target_px rounds the bend
         tan_vec = target_px - nearest_px
         tan_norm = float(np.linalg.norm(tan_vec))
@@ -297,7 +397,7 @@ class MissionManager:
             tan_norm = float(np.linalg.norm(tan_vec))
         unit_tan = tan_vec / tan_norm if tan_norm > 1e-6 else np.zeros(2)
 
-        return nearest_px, target_px, unit_tan, cos_turn
+        return nearest_px, target_px, unit_tan, cos_turn, sharpness, vert_exit, dist_to_corner_cm
 
     def step(
         self,
@@ -334,7 +434,20 @@ class MissionManager:
                 "should_land": False,
                 "depth_w_px": self.depth_w_ema,
                 "depth_ref_w_px": self.depth_ref_w_px,
+                "speed_scale": self.speed_scale,
+                "ff_x_rc": self.ff_x_rc,
+                "ff_z_rc": self.ff_z_rc,
+                "max_x_rc": int(self.rc_limits["max_x"]),
+                "max_z_rc": int(self.rc_limits["max_z"]),
             }
+
+        # Track smoothed horizontal velocity (cm/s) for proactive corner braking
+        if drone_px is not None:
+            cur_x_cm = float(drone_px[0]) * self.px2cm
+            if self._prev_drone_x_cm is not None:
+                raw_vx = (cur_x_cm - self._prev_drone_x_cm) / max(float(dt), 1e-3)
+                self._vx_est_cm_s = 0.65 * self._vx_est_cm_s + 0.35 * raw_vx
+            self._prev_drone_x_cm = cur_x_cm
 
         # Collect depth reference samples immediately once airborne until locked (no wasted hover delay)
         collect_ref = self.depth_ref_w_px is None and self.phase in (
@@ -386,6 +499,7 @@ class MissionManager:
                         deadband_rc=float(self.rc_limits["deadband_rc"]),
                         min_effective_rc=float(self.rc_limits["min_effective_rc"]),
                     )
+                    u_x = self.x_damper.step(u_x, dt)
                     u_z, _ = self.pid_track_z.update(
                         err_z_cm,
                         dt,
@@ -407,12 +521,21 @@ class MissionManager:
                 self.progress_steps = 0
                 self.pid_track_x.reset()
                 self.pid_track_z.reset()
+                self.x_damper.reset()
 
         if self.phase == MissionPhase.TRACKING:
             if drone_px is None:
                 rc = (0, 0, 0, 0)
             else:
-                n_px, t_px, unit_tan, cos_turn = self._update_waypoint_progress(drone_px)
+                (
+                    n_px,
+                    t_px,
+                    unit_tan,
+                    cos_turn,
+                    sharpness,
+                    vert_exit,
+                    dist_to_corner_cm,
+                ) = self._update_waypoint_progress(drone_px)
                 nearest_px = (float(n_px[0]), float(n_px[1]))
                 target_px = (float(t_px[0]), float(t_px[1]))
 
@@ -462,14 +585,25 @@ class MissionManager:
                 ff_x = ff_x_raw + lead_x
                 ff_z = ff_z_raw + lead_z
 
+                min_eff_rc = float(self.rc_limits["min_effective_rc"])
                 u_x, _ = self.pid_track_x.update(
                     err_x_cm,
                     dt,
                     float(self.rc_limits["max_x"]),
                     feedforward=ff_x,
                     deadband_rc=float(self.rc_limits["deadband_rc"]),
-                    min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                    min_effective_rc=0.0 if self.x_damper.enabled else min_eff_rc,
                 )
+                # Proactive horizontal braking before turning into vertical edges
+                if self.corner_brake_gain > 0.0 and sharpness > 0.2 and vert_exit > 0.0:
+                    prox = max(0.0, 1.0 - dist_to_corner_cm / max(1.0, self.corner_lookahead_cm))
+                    u_x -= self.corner_brake_gain * sharpness * vert_exit * (0.35 + 0.65 * prox) * self._vx_est_cm_s
+
+                # Active X-axis resonance damper (cancels Lab1 underdamped sway while climbing/descending)
+                u_x = self.x_damper.step(u_x, dt)
+                if self.x_damper.enabled and min_eff_rc > 0.0 and 0.0 < abs(u_x) < min_eff_rc and abs(err_x_cm) > 1.0:
+                    u_x = min_eff_rc if u_x > 0 else -min_eff_rc
+
                 u_z, _ = self.pid_track_z.update(
                     err_z_cm,
                     dt,
@@ -553,6 +687,7 @@ class MissionManager:
                 err_radial_cm = float(np.hypot(err_x_cm, err_z_cm))
 
                 u_x, _ = self.pid_track_x.update(err_x_cm, dt, float(self.rc_limits["max_x"]) * self.align_kp_scale)
+                u_x = self.x_damper.step(u_x, dt)
                 u_z, _ = self.pid_track_z.update(err_z_cm, dt, float(self.rc_limits["max_z"]) * self.align_kp_scale)
                 rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
 
@@ -579,4 +714,9 @@ class MissionManager:
             "should_land": should_land,
             "depth_w_px": self.depth_w_ema,
             "depth_ref_w_px": self.depth_ref_w_px,
+            "speed_scale": self.speed_scale,
+            "ff_x_rc": self.ff_x_rc,
+            "ff_z_rc": self.ff_z_rc,
+            "max_x_rc": int(self.rc_limits["max_x"]),
+            "max_z_rc": int(self.rc_limits["max_z"]),
         }

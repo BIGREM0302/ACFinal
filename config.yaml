@@ -64,8 +64,8 @@ drone:
 
   # RC 輸出限幅與抗靜摩擦 (Tello rc 範圍 -100 ~ +100)
   rc_limits:
-    max_x: 62                   # 水平最大 RC 輸出 (高速競賽版；實飛初次測試可先降為 35~45)
-    max_z: 75                   # 垂直最大 RC 輸出 (Z 軸阻尼高可給較大上限加速上下段)
+    max_x: 65                   # 水平最大 RC 輸出 (搭配 X 軸主動共振阻尼可高速零擺盪；初飛可選 Safe 檔 45)
+    max_z: 65                   # 垂直最大 RC 輸出 (與 X 軸均衡)
     deadband_rc: 0              # 小於此 RC 值直接歸零
     min_effective_rc: 6         # 最小有效推力補償：當非零輸出時至少給到此值以克服風阻/死區 (0=關閉)
 
@@ -170,17 +170,18 @@ vision_track:
 
   # 前瞻追蹤與貼線煞車演算法 (Lookahead + Phase-Lead Feedforward + Predictive Corner Slowdown)
   # 想要更貼線：縮小 lookahead_cm、降低 tangent_feedforward_x/z_rc、或縮小 error_slowdown_cm
-  lookahead_cm: 7.5             # 前瞻追蹤距離 (cm)
+  lookahead_cm: 7.5             # 前瞻追蹤距離 (cm)，已改為連續弧長插值 + 急彎自動縮短
   progress_search_window: 16    # 局部搜尋視窗 (高速時放寬防卡點，程式內限制單幀最多前進 3 格防跳角)
-  tangent_feedforward_rc: 24.0  # 預設切線巡航前饋基準 (若未設分軸值則沿用此值)
-  tangent_feedforward_x_rc: 24.0  # 水平 X 軸切線前饋 (配合低阻尼 X 軸避免過彎甩出)
-  tangent_feedforward_z_rc: 40.0  # 垂直 Z 軸切線前饋 (善用高阻尼 Z 軸全力衝刺上下段)
-  ff_lead_x_s: 0.90             # X 軸相位超前前饋時間常數 (抵銷 Lab1 X 軸慣性延遲並於入彎主動反打煞車)
-  ff_lead_z_s: 0.20             # Z 軸相位超前前饋時間常數 (對應 Lab1 Z 軸快速響應)
-  ff_lead_tau_s: 0.14           # 相位超前微分低通濾波時間常數 (秒)，確保輸出平順不抖動
-  error_slowdown_cm: 8.0        # 偏離中心線達此公分數時自動減速煞車，優先吸回紅線！
-  corner_slowdown: 0.90         # 遇 90 度急轉彎自動減速比例 (配合提早預判，入彎急煞防甩尾)
-  corner_lookahead_cm: 42.0     # 提前預判彎道距離 (cm)：高速入彎前先減速
+  tangent_feedforward_rc: 28.0  # 預設切線巡航前饋基準 (若未設分軸值則沿用此值)
+  tangent_feedforward_x_rc: 28.0  # 水平 X 軸切線前饋 (搭配 X 軸主動阻尼濾波器高速不晃)
+  tangent_feedforward_z_rc: 30.0  # 垂直 Z 軸切線前饋 (與 X 軸接近均速，自然平順)
+  ff_lead_x_s: 1.15             # X 軸相位超前前饋時間常數 (對應阻尼化後有效相位延遲 2*zd/wd)
+  ff_lead_z_s: 0.10             # Z 軸輕量相位超前
+  ff_lead_tau_s: 0.14           # 相位超前微分低通濾波時間常數 (秒)，確保輸出平順且零相位落後
+  error_slowdown_cm: 9.5        # 偏離中心線達此公分數時自動減速煞車，優先吸回紅線！
+  corner_slowdown: 0.92         # 遇 90 度急轉彎自動減速比例
+  corner_lookahead_cm: 48.0     # 提前預判宏觀 90 度彎道距離 (cm)：不影響圓形，專煞方形直角
+  corner_brake_gain: 1.20       # 進垂直邊前主動反打煞車水平速度增益 (消除進彎甩出)
   finish_brake_cm: 30.0         # 閉環終點前平滑降速距離 (cm)，避免衝過起點浪費降落對位時間
   finish_tolerance_cm: 15.0     # 到達終點/起點完成圈數判定半徑 (cm)
 
@@ -224,19 +225,30 @@ controller:
   # --- (A) 循跡飛行 PIDF (Theme 1 & Theme 2 A->B) ---
   track_pid:
     x:
-      kp: 0.55                  # X 軸阻尼較低 (zeta=0.45)，維持適中 Kp 搭配高 Kd 防震盪
-      ki: 0.005                 # 小量積分消除穩態誤差而不造成過衝
-      kd: 0.88                  # 強化速度阻尼煞車，抑制高速過彎擺盪
-      tf: 0.035                 # 微分濾波時間常數 Tf (秒)
+      kp: 0.75                  # 搭配下方 x_damping_filter 主動消除 X 軸低阻尼共振後可穩定拉高 Kp
+      ki: 0.008                 # 小量積分消除穩態誤差而不造成過衝
+      kd: 0.38                  # 輕量阻尼 (不再需過大 Kd 放大雜訊)
+      tf: 0.080                 # 微分低通濾波時間常數，確保輸出平順
       integral_limit: 120.0     # Anti-windup 積分夾限
       error_deadband_cm: 1.0    # 誤差小於 1 cm 不積累微調，減少懸停抖動
     z:
-      kp: 2.30                  # 垂直軸阻尼高 (zeta=0.80)，高 Kp 讓高度在高速下仍緊貼軌跡
-      ki: 0.03
-      kd: 0.50
-      tf: 0.035
+      kp: 1.60                  # 適中垂直增益：維持貼線同時消除高速垂直過衝與抽動
+      ki: 0.02
+      kd: 0.30                  # 柔順垂直阻尼，避免高頻油門抖動
+      tf: 0.080                 # 較平滑的微分濾波，讓上下飛行極度平順
       integral_limit: 120.0
       error_deadband_cm: 1.0
+
+  # --- (A2) X 軸主動共振阻尼補償器 (Biquad Pole-Zero Compensator) ---
+  # H(s) = (wd^2 / wz^2) * (s^2 + 2*zz*wz*s + wz^2) / (s^2 + 2*zd*wd*s + wd^2)
+  # 抵銷 Lab 1 X 軸低阻尼極點 (wn=1.0, zeta=0.45)，轉換成近臨界阻尼 (wd=1.5, zd=0.90)，
+  # 徹底根除上下飛行時的左右鐘擺晃動！
+  x_damping_filter:
+    enabled: true
+    wz: 1.0                     # 對應 Lab 1 Gx(s) 自然頻率 wn
+    zz: 0.45                    # 對應 Lab 1 Gx(s) 阻尼比 zeta
+    wd: 1.50                    # 目標阻尼化後頻率 (rad/s)
+    zd: 0.90                    # 目標阻尼比 (0.88~0.92 幾乎無過衝與擺盪)
 
   # --- (B) 雷射導引追隨 PIDF (Theme 2 B->C) ---
   laser_pid:

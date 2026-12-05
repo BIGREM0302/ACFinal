@@ -21,11 +21,12 @@ echo    6. SIM on RealPhoto - Theme 2 Race      (LaserDirect (1).jpg)
 echo    7. SIM on Synthetic Wall - Theme 1 (Choose Circle / Tilted Square / Pentagon)
 echo.
 echo  [LIVE CALIBRATION and HARDWARE CHECK - Run via Menu, Zero CLI Needed]
+echo    A. ONE-CLICK AUTO-CALIBRATE          [Auto ROI + px2cm + HSV + Lighting!]
 echo    8. Tello Wi-Fi Diagnostics + Manual RC Test (tello_manual_test.py)
 echo    9. LIVE Camera Preview - Dry-Run No Drone (Check ROI / Track / Mask)
-echo   10. Calibrate Camera ROI Crop        [saves camera.roi]
-echo   11. Calibrate Pixel Scale px2cm      [saves camera.px2cm]
-echo   12. Calibrate HSV Color Mask         [saves red/blue/laser HSV]
+echo   10. Manual Calibrate Camera ROI Crop   [saves camera.roi]
+echo   11. Manual Calibrate Pixel Scale px2cm [saves camera.px2cm]
+echo   12. Manual Calibrate HSV Color Mask    [saves red/blue/laser HSV]
 echo.
 echo  [POST-FLIGHT MATLAB ANALYSIS and TUNING - Headless]
 echo   13. MATLAB Analyze Latest Flight + Export 300 DPI Plots (analyze_flight.m)
@@ -36,9 +37,10 @@ echo.
 echo    0. Exit
 echo ========================================================================
 set "choice="
-set /p "choice=Select option (0-16, Enter = 3): "
+set /p "choice=Select option (0-16 or A, Enter = 3): "
 if "%choice%"=="" set "choice=3"
 
+if /i "%choice%"=="a" goto :optA
 if "%choice%"=="0" goto :eof
 if "%choice%"=="1" goto :opt1
 if "%choice%"=="2" goto :opt2
@@ -58,28 +60,54 @@ if "%choice%"=="15" goto :opt15
 if "%choice%"=="16" goto :opt16
 goto :menu
 
+:optA
+echo.
+echo  [ONE-CLICK AUTO-CALIBRATION]
+echo  Automatically detects wall ROI, Red/Blue HSV, px2cm scale (150cm track), and room lighting!
+set "ac_src="
+set /p "ac_src=Source [Enter=camera (LIVE & Save), p=photo test (--no-save), s=synthetic test (--no-save)]: "
+set "ac_cm="
+set /p "ac_cm=Known Theme 1 circle diameter / square side in cm (Enter=150): "
+if "%ac_cm%"=="" set "ac_cm=150"
+if /i "%ac_src%"=="p" goto :optA_photo
+if /i "%ac_src%"=="s" goto :optA_syn
+"%PY_EXE%" python\auto_calibrate.py --video camera --mode theme1 --known-cm %ac_cm%
+goto :after_cmd
+:optA_photo
+"%PY_EXE%" python\auto_calibrate.py --video "realPhotos\SquareCircle (4).jpg" --mode theme1 --known-cm %ac_cm% --no-save
+goto :after_cmd
+:optA_syn
+"%PY_EXE%" python\auto_calibrate.py --video synthetic_square --mode theme1 --known-cm %ac_cm% --no-save
+goto :after_cmd
+
 :opt1
-"%PY_EXE%" python\main.py --mode theme1 --live --video camera
+call :ask_speed
+"%PY_EXE%" python\main.py --mode theme1 --live --video camera --auto-calibrate %SPD_ARGS%
 goto :after_cmd
 
 :opt2
-"%PY_EXE%" python\main.py --mode theme2_race --live --video camera
+call :ask_speed
+"%PY_EXE%" python\main.py --mode theme2_race --live --video camera --auto-calibrate %SPD_ARGS%
 goto :after_cmd
 
 :opt3
-"%PY_EXE%" python\main.py
+call :ask_speed
+"%PY_EXE%" python\main.py %SPD_ARGS%
 goto :after_cmd
 
 :opt4
-"%PY_EXE%" python\main.py --mode theme1 --dry-run --video "realPhotos\Circle_crop.jpg"
+call :ask_speed
+"%PY_EXE%" python\main.py --mode theme1 --dry-run --video "realPhotos\Circle_crop.jpg" %SPD_ARGS%
 goto :after_cmd
 
 :opt5
-"%PY_EXE%" python\main.py --mode theme1 --dry-run --video "realPhotos\Square_crop.jpg"
+call :ask_speed
+"%PY_EXE%" python\main.py --mode theme1 --dry-run --video "realPhotos\Square_crop.jpg" %SPD_ARGS%
 goto :after_cmd
 
 :opt6
-"%PY_EXE%" python\main.py --mode theme2_race --dry-run --video "realPhotos\LaserDirect (1).jpg"
+call :ask_speed
+"%PY_EXE%" python\main.py --mode theme2_race --dry-run --video "realPhotos\LaserDirect (1).jpg" %SPD_ARGS%
 goto :after_cmd
 
 :opt7
@@ -89,7 +117,8 @@ if "%syn_s%"=="" set "syn_s=1"
 set "syn_arg=synthetic_circle"
 if "%syn_s%"=="2" set "syn_arg=synthetic_square"
 if "%syn_s%"=="3" set "syn_arg=synthetic_custom"
-"%PY_EXE%" python\main.py --mode theme1 --dry-run --video %syn_arg%
+call :ask_speed
+"%PY_EXE%" python\main.py --mode theme1 --dry-run --video %syn_arg% %SPD_ARGS%
 goto :after_cmd
 
 :opt8
@@ -102,7 +131,8 @@ set /p "cam_m=Mode [1=theme1 (any closed loop), 2=theme2_race (open S-track)] (E
 if "%cam_m%"=="" set "cam_m=1"
 set "mode_arg=theme1"
 if "%cam_m%"=="2" set "mode_arg=theme2_race"
-"%PY_EXE%" python\main.py --mode %mode_arg% --dry-run --video camera
+call :ask_speed
+"%PY_EXE%" python\main.py --mode %mode_arg% --dry-run --video camera %SPD_ARGS%
 goto :after_cmd
 
 :opt10
@@ -173,3 +203,45 @@ goto :after_cmd
 echo.
 pause
 goto :menu
+
+:ask_speed
+set "SPD_ARGS="
+echo.
+echo  Speed Profile (runtime only, does NOT edit config.yaml; also press [ / ] in HUD):
+echo    1. Fast / Config Default  [Enter]
+echo    2. Safe Live First-Flight (ff 16/20, max 45/48)
+echo    3. Conservative           (ff 10/14, max 35/38)
+echo    4. Custom (enter scale e.g. 0.75, OR "ff_x ff_z [max_x max_z]")
+set "spd_c="
+set /p "spd_c=Select speed [1-4, Enter=1]: "
+if "%spd_c%"=="" goto :eof
+if "%spd_c%"=="1" goto :eof
+if "%spd_c%"=="2" goto :ask_speed_safe
+if "%spd_c%"=="3" goto :ask_speed_cons
+if "%spd_c%"=="4" goto :ask_speed_custom
+goto :eof
+
+:ask_speed_safe
+set "SPD_ARGS=--speed-preset safe"
+goto :eof
+
+:ask_speed_cons
+set "SPD_ARGS=--speed-preset conservative"
+goto :eof
+
+:ask_speed_custom
+set "c_in="
+set /p "c_in=Enter scale (e.g. 0.7) OR 'ff_x ff_z [max_x max_z]' (e.g. 16 20 45 48): "
+if "%c_in%"=="" goto :eof
+for /f "tokens=1-4" %%a in ("%c_in%") do (
+    if "%%b"=="" (
+        set "SPD_ARGS=--speed-scale %%a"
+    ) else if "%%c"=="" (
+        set "SPD_ARGS=--ff-x %%a --ff-z %%b"
+    ) else if "%%d"=="" (
+        set "SPD_ARGS=--ff-x %%a --ff-z %%b --max-x %%c"
+    ) else (
+        set "SPD_ARGS=--ff-x %%a --ff-z %%b --max-x %%c --max-z %%d"
+    )
+)
+goto :eof

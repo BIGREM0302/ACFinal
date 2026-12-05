@@ -108,3 +108,73 @@ class PIDFController:
             "u_sat": u,
         }
         return u, terms
+
+
+class BiquadCompensator:
+    """Tustin-discretized biquad pole-zero compensator for active resonance damping.
+
+    H(s) = (wd^2 / wz^2) * (s^2 + 2*zz*wz*s + wz^2) / (s^2 + 2*zd*wd*s + wd^2)
+    - DC gain = 1.0 (zero steady-state distortion)
+    - Bounded high-frequency gain = (wd / wz)^2
+    - Cancels underdamped X-axis resonance (wz=1.0, zz=0.45) and places critically damped poles (wd, zd).
+    """
+
+    def __init__(
+        self,
+        enabled: bool = False,
+        wz: float = 1.0,
+        zz: float = 0.45,
+        wd: float = 1.50,
+        zd: float = 0.90,
+    ):
+        self.enabled = bool(enabled)
+        self.wz = float(wz)
+        self.zz = float(zz)
+        self.wd = float(wd)
+        self.zd = float(zd)
+        self.x1 = 0.0
+        self.x2 = 0.0
+        self.y1 = 0.0
+        self.y2 = 0.0
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any] | None) -> "BiquadCompensator":
+        if not d:
+            return cls(enabled=False)
+        return cls(
+            enabled=bool(d.get("enabled", False)),
+            wz=float(d.get("wz", 1.0)),
+            zz=float(d.get("zz", 0.45)),
+            wd=float(d.get("wd", 1.50)),
+            zd=float(d.get("zd", 0.90)),
+        )
+
+    def reset(self) -> None:
+        self.x1 = 0.0
+        self.x2 = 0.0
+        self.y1 = 0.0
+        self.y2 = 0.0
+
+    def step(self, x: float, dt: float) -> float:
+        if not self.enabled:
+            return float(x)
+        dt = max(1e-3, float(dt))
+        k = 2.0 / dt
+        k2 = k * k
+        wz2 = self.wz * self.wz
+        wd2 = self.wd * self.wd
+        gain = wd2 / max(1e-9, wz2)
+
+        b0 = gain * (k2 + 2.0 * self.zz * self.wz * k + wz2)
+        b1 = gain * (2.0 * wz2 - 2.0 * k2)
+        b2 = gain * (k2 - 2.0 * self.zz * self.wz * k + wz2)
+
+        a0 = k2 + 2.0 * self.zd * self.wd * k + wd2
+        a1 = 2.0 * wd2 - 2.0 * k2
+        a2 = k2 - 2.0 * self.zd * self.wd * k + wd2
+
+        x = float(x)
+        y = (b0 * x + b1 * self.x1 + b2 * self.x2 - a1 * self.y1 - a2 * self.y2) / a0
+        self.x2, self.x1 = self.x1, x
+        self.y2, self.y1 = self.y1, y
+        return y

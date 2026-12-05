@@ -12,8 +12,10 @@ from typing import Dict, Any, Optional, Tuple, List
 
 import cv2
 import numpy as np
+import yaml
 from scipy.io import savemat
 
+from auto_calibrate import apply_auto_calibration_to_cfg, run_auto_calibration
 from config_loader import load_config, open_camera_capture, resolve_video_source
 from hud_visualizer import render_hud
 from mission_manager import MissionManager, MissionPhase, PHASE_NAMES
@@ -155,6 +157,28 @@ def main() -> None:
     parser.add_argument("--video", default=None, help="Override video_source (e.g. 'synthetic' or .mp4 path)")
     parser.add_argument("--headless", action="store_true", help="Disable GUI window (for automated testing)")
     parser.add_argument("--max-seconds", type=float, default=0.0, help="Auto-stop after N seconds (0=no limit)")
+    parser.add_argument(
+        "--speed-preset",
+        choices=["fast", "safe", "conservative"],
+        default=None,
+        help="Runtime speed preset without editing config.yaml: fast (config default), safe (ff 16/26, max 45/55), conservative (ff 10/16, max 35/40)",
+    )
+    parser.add_argument("--speed-scale", type=float, default=None, help="Multiply ff_x/ff_z and max_x/max_z by scale (e.g. 0.75)")
+    parser.add_argument("--ff-x", type=float, default=None, help="Override vision_track.tangent_feedforward_x_rc for this run")
+    parser.add_argument("--ff-z", type=float, default=None, help="Override vision_track.tangent_feedforward_z_rc for this run")
+    parser.add_argument("--max-x", type=int, default=None, help="Override drone.rc_limits.max_x for this run")
+    parser.add_argument("--max-z", type=int, default=None, help="Override drone.rc_limits.max_z for this run")
+    parser.add_argument(
+        "--auto-calibrate",
+        action="store_true",
+        help="Run one-click auto-calibration (HSV + px2cm + wall lighting) automatically before flight",
+    )
+    parser.add_argument(
+        "--known-cm",
+        type=float,
+        default=150.0,
+        help="Known physical diameter/side length (cm) for Theme 1 auto-calibration (default: 150)",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -166,6 +190,49 @@ def main() -> None:
         cfg["project"]["dry_run"] = False
     if args.video:
         cfg["project"]["video_source"] = args.video
+
+    # Runtime speed overrides (in-memory only; never modifies Final/config.yaml)
+    vt_cfg = cfg["vision_track"]
+    rc_cfg = cfg["drone"]["rc_limits"]
+    if args.speed_preset == "safe":
+        vt_cfg["tangent_feedforward_rc"] = 16.0
+        vt_cfg["tangent_feedforward_x_rc"] = 16.0
+        vt_cfg["tangent_feedforward_z_rc"] = 20.0
+        rc_cfg["max_x"] = 45
+        rc_cfg["max_z"] = 48
+    elif args.speed_preset == "conservative":
+        vt_cfg["tangent_feedforward_rc"] = 10.0
+        vt_cfg["tangent_feedforward_x_rc"] = 10.0
+        vt_cfg["tangent_feedforward_z_rc"] = 14.0
+        rc_cfg["max_x"] = 35
+        rc_cfg["max_z"] = 38
+
+    if args.speed_scale is not None:
+        sc = max(0.30, min(1.50, float(args.speed_scale)))
+        base_ff = float(vt_cfg.get("tangent_feedforward_rc", 8.0))
+        base_ffx = float(vt_cfg.get("tangent_feedforward_x_rc", base_ff))
+        base_ffz = float(vt_cfg.get("tangent_feedforward_z_rc", base_ff))
+        vt_cfg["tangent_feedforward_rc"] = round(base_ff * sc, 2)
+        vt_cfg["tangent_feedforward_x_rc"] = round(base_ffx * sc, 2)
+        vt_cfg["tangent_feedforward_z_rc"] = round(base_ffz * sc, 2)
+        rc_cfg["max_x"] = int(max(15, min(100, round(float(rc_cfg["max_x"]) * sc))))
+        rc_cfg["max_z"] = int(max(15, min(100, round(float(rc_cfg["max_z"]) * sc))))
+
+    if args.ff_x is not None:
+        vt_cfg["tangent_feedforward_x_rc"] = float(args.ff_x)
+        vt_cfg["tangent_feedforward_rc"] = float(args.ff_x)
+    if args.ff_z is not None:
+        vt_cfg["tangent_feedforward_z_rc"] = float(args.ff_z)
+    if args.max_x is not None:
+        rc_cfg["max_x"] = int(max(10, min(100, args.max_x)))
+    if args.max_z is not None:
+        rc_cfg["max_z"] = int(max(10, min(100, args.max_z)))
+
+    print(
+        f"[Speed] Active config: ff_x={vt_cfg.get('tangent_feedforward_x_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
+        f"ff_z={vt_cfg.get('tangent_feedforward_z_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
+        f"max_x={rc_cfg['max_x']}, max_z={rc_cfg['max_z']}"
+    )
 
     raw_mode = str(cfg["project"]["mode"]).lower()
     mode = normalize_mode(raw_mode)
@@ -255,17 +322,42 @@ def main() -> None:
     bg_frames = int(cfg["vision_drone"].get("bg_learn_frames", 25))
     print(f"[Init] 正在學習乾淨背景 ({bg_frames} 幀)... 請確保無人機尚未進入畫面或靜置不動")
     clean_bg = None
+    learned_frames: List[np.ndarray] = []
     for _ in range(bg_frames):
         ok, frm = read_base_frame()
         if ok and frm is not None:
             tracker.learn_background_frame(frm)
             clean_bg = frm
+            if len(learned_frames) < 12:
+                learned_frames.append(frm.copy())
         if is_live_cam:
             time.sleep(0.03)
     if clean_bg is None:
         raise RuntimeError("無法讀取畫面來學習背景。")
 
-    ref = extract_scene_reference(clean_bg, cfg)
+    if args.auto_calibrate:
+        print(f"[AutoCalib] 執行起飛前自動校正 (known={args.known_cm:.0f}cm)...")
+        cal_res = run_auto_calibration(
+            learned_frames if learned_frames else [clean_bg],
+            cfg,
+            mode=mode,
+            known_cm=args.known_cm,
+            compute_roi=False,
+        )
+        for note in cal_res.notes:
+            print(f"[AutoCalib] {note}")
+        if cal_res.ok:
+            apply_auto_calibration_to_cfg(cfg, cal_res, write_yaml=(not dry_run))
+            px2cm = float(cfg["camera"]["px2cm"])
+            # Rebuild tracker with updated lighting/shadow thresholds and re-learn clean frames
+            tracker = DroneVisionTracker(cfg)
+            for lf in (learned_frames if learned_frames else [clean_bg]):
+                tracker.learn_background_frame(lf)
+            ref = cal_res.ref if cal_res.ref is not None else extract_scene_reference(clean_bg, cfg)
+        else:
+            ref = extract_scene_reference(clean_bg, cfg)
+    else:
+        ref = extract_scene_reference(clean_bg, cfg)
     for note in ref.notes:
         print(f"[Track] {note}")
 
@@ -279,6 +371,14 @@ def main() -> None:
     ok_enc, buf = cv2.imencode(".jpg", clean_bg)
     if ok_enc:
         buf.tofile(str(bg_path))
+
+    def save_run_config() -> None:
+        cfg_clean = {k: v for k, v in cfg.items() if k != "_meta"}
+        cfg_out_path = run_dir / "config.yaml"
+        with cfg_out_path.open("w", encoding="utf-8") as f:
+            yaml.safe_dump(cfg_clean, f, allow_unicode=True, sort_keys=False)
+
+    save_run_config()
 
     state0 = driver.get_state()
     print(f"[Drone] 連線成功！電量={state0.get('bat', '--')}% (dry_run={dry_run})")
@@ -467,6 +567,7 @@ def main() -> None:
             if key == ord(" ") or key == 32:
                 if mission.phase == MissionPhase.WAIT_START:
                     if not getattr(driver, "takeoff_pending", False):
+                        save_run_config()
                         up_cm = int(cfg["drone"].get("initial_up_cm", 0))
                         t_start = time.perf_counter()
                         driver.takeoff_async(initial_up_cm=up_cm)
@@ -474,11 +575,75 @@ def main() -> None:
                             mission.start_mission()
                 else:
                     mission.force_next_phase()
+            elif (
+                key in (ord("["), ord("-"), ord("_"))
+                and mission.phase == MissionPhase.WAIT_START
+                and not getattr(driver, "takeoff_pending", False)
+            ):
+                ffx, ffz, mxx, mxz = mission.set_speed_scale(mission.speed_scale - 0.10)
+                save_run_config()
+                print(f"[Speed] {int(round(mission.speed_scale*100))}% -> ff_x={ffx}, ff_z={ffz}, max_x={mxx}, max_z={mxz}")
+            elif (
+                key in (ord("]"), ord("+"), ord("="))
+                and mission.phase == MissionPhase.WAIT_START
+                and not getattr(driver, "takeoff_pending", False)
+            ):
+                ffx, ffz, mxx, mxz = mission.set_speed_scale(mission.speed_scale + 0.10)
+                save_run_config()
+                print(f"[Speed] {int(round(mission.speed_scale*100))}% -> ff_x={ffx}, ff_z={ffz}, max_x={mxx}, max_z={mxz}")
+            elif (
+                key == ord("0")
+                and mission.phase == MissionPhase.WAIT_START
+                and not getattr(driver, "takeoff_pending", False)
+            ):
+                ffx, ffz, mxx, mxz = mission.set_speed_scale(1.0)
+                save_run_config()
+                print(f"[Speed] Reset 100% -> ff_x={ffx}, ff_z={ffz}, max_x={mxx}, max_z={mxz}")
+            elif key in (ord("c"), ord("C")) and mission.phase == MissionPhase.WAIT_START and not getattr(driver, "takeoff_pending", False):
+                prev_scale = mission.speed_scale
+                if prev_scale != 1.0:
+                    mission.set_speed_scale(1.0)
+                print(f"[AutoCalib] 執行一鍵現場自動校正 (known={args.known_cm:.0f}cm)...")
+                cal_frames = [frame.copy()]
+                if is_live_cam:
+                    for _ in range(8):
+                        ok_c, frm_c = read_base_frame()
+                        if ok_c and frm_c is not None:
+                            cal_frames.append(frm_c.copy())
+                        time.sleep(0.02)
+                cal_res = run_auto_calibration(cal_frames, cfg, mode=mode, known_cm=args.known_cm, compute_roi=False)
+                for note in cal_res.notes:
+                    print(f"[AutoCalib] {note}")
+                if cal_res.ok:
+                    apply_auto_calibration_to_cfg(cfg, cal_res, write_yaml=(not dry_run))
+                    px2cm = float(cfg["camera"]["px2cm"])
+                    tracker = DroneVisionTracker(cfg)
+                    for cf in cal_frames:
+                        tracker.learn_background_frame(cf)
+                    ref = cal_res.ref if cal_res.ref is not None else extract_scene_reference(frame, cfg)
+                    if isinstance(driver, SimulatedTelloDriver):
+                        sx_px, sy_px = ref.waypoints_px[0]
+                        driver.set_initial_position_cm(sx_px * px2cm, sy_px * px2cm)
+                    mission = MissionManager(cfg, ref, px2cm)
+                    if prev_scale != 1.0:
+                        mission.set_speed_scale(prev_scale)
+                    save_run_config()
+                    print(f"[AutoCalib] 完成！px2cm={px2cm:.5f}, shadow={cfg['vision_drone']['shadow_thresh']} (已更新並準備起飛)")
+                else:
+                    if prev_scale != 1.0:
+                        mission.set_speed_scale(prev_scale)
+                    print("[AutoCalib] 警告：未偵測到完整紅線，維持原設定。")
             elif key in (ord("b"), ord("B")) and mission.phase == MissionPhase.WAIT_START:
+                prev_scale = mission.speed_scale
+                if prev_scale != 1.0:
+                    mission.set_speed_scale(1.0)
                 tracker.reset_tracking()
                 tracker.learn_background_frame(frame)
                 ref = extract_scene_reference(frame, cfg)
                 mission = MissionManager(cfg, ref, px2cm)
+                if prev_scale != 1.0:
+                    mission.set_speed_scale(prev_scale)
+                save_run_config()
                 print("[Init] 已重新學習背景並更新路徑參考。")
             elif key in (ord("l"), ord("L")):
                 driver.land()
@@ -518,7 +683,9 @@ def main() -> None:
         if not args.headless:
             cv2.destroyAllWindows()
 
-    # Save telemetry logs (.csv & .mat for MATLAB analysis)
+    # Save telemetry logs (.csv & .mat for MATLAB analysis) + final effective config.yaml
+    save_run_config()
+    print(f"[Log] 已儲存當次設定：{run_dir / 'config.yaml'}")
     if records:
         if bool(cfg["logging"].get("save_csv", True)):
             csv_path = run_dir / "data.csv"
