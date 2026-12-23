@@ -1,4 +1,4 @@
-"""Interactive HSV calibrator for Red Track, Blue Zones, Laser Spot, and Drone Marker."""
+"""Interactive HSV calibrator for the red circle."""
 
 import argparse
 from pathlib import Path
@@ -31,7 +31,7 @@ def open_hsv_source(cfg: dict):
     if isinstance(src, str) and Path(src).suffix.lower() in IMAGE_EXTS:
         static_img = apply_camera_transforms(load_photo_resized(src, max_w, max_h), cfg)
         return None, static_img, src
-    cap = open_camera_capture(src, cfg)
+    cap = open_camera_capture(src, cfg, preflight=True)
     return cap, None, src
 
 
@@ -45,23 +45,6 @@ def _save_hsv_to_config(cfg: dict, target: str, low: list[int], high: list[int])
         update_yaml_scalar(path, "vision_track", "red_hsv_low2", [h2, low[1], low[2]])
         update_yaml_scalar(path, "vision_track", "red_hsv_high2", [179, high[1], high[2]])
         return True
-    if target == "blue":
-        update_yaml_scalar(path, "vision_track", "blue_hsv_low", low)
-        update_yaml_scalar(path, "vision_track", "blue_hsv_high", high)
-        return True
-    if target == "laser_red":
-        h2 = int(cfg["vision_laser"]["red_hsv_low2"][0])
-        update_yaml_scalar(path, "vision_laser", "color", "red")
-        update_yaml_scalar(path, "vision_laser", "red_hsv_low1", low)
-        update_yaml_scalar(path, "vision_laser", "red_hsv_high1", high)
-        update_yaml_scalar(path, "vision_laser", "red_hsv_low2", [h2, low[1], low[2]])
-        update_yaml_scalar(path, "vision_laser", "red_hsv_high2", [179, high[1], high[2]])
-        return True
-    if target == "laser_green":
-        update_yaml_scalar(path, "vision_laser", "color", "green")
-        update_yaml_scalar(path, "vision_laser", "green_hsv_low", low)
-        update_yaml_scalar(path, "vision_laser", "green_hsv_high", high)
-        return True
     return False
 
 
@@ -69,7 +52,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Interactive HSV Calibration Tool")
     parser.add_argument("--config", default=None)
     parser.add_argument("--video", default=None, help="Override project.video_source (camera / synthetic / video / photo)")
-    parser.add_argument("--target", default="red", choices=["red", "blue", "laser_red", "laser_green", "marker"])
+    parser.add_argument("--target", default="red", choices=["red"])
     parser.add_argument("--no-save", action="store_true", help="Practice mode: print values on [S] without overwriting config.yaml")
     parser.add_argument("--check-only", action="store_true", help="Load source and exit cleanly without opening GUI")
     args = parser.parse_args()
@@ -93,15 +76,7 @@ def main() -> None:
     cv2.namedWindow(win)
 
     vt = cfg["vision_track"]
-    vl = cfg["vision_laser"]
-    vm = cfg["vision_drone"]["marker_assist"]
-    defaults = {
-        "red": tuple(vt["red_hsv_low1"] + vt["red_hsv_high1"]),
-        "blue": tuple(vt["blue_hsv_low"] + vt["blue_hsv_high"]),
-        "laser_red": tuple(vl["red_hsv_low1"] + vl["red_hsv_high1"]),
-        "laser_green": tuple(vl["green_hsv_low"] + vl["green_hsv_high"]),
-        "marker": tuple(vm["hsv_low"] + vm["hsv_high"]),
-    }[args.target]
+    defaults = tuple(vt["red_hsv_low1"] + vt["red_hsv_high1"])
 
     for name, val, mx in [
         ("H_min", defaults[0], 179),
@@ -132,10 +107,9 @@ def main() -> None:
 
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, np.array([h_min, s_min, v_min]), np.array([h_max, s_max, v_max]))
-        if args.target in ("red", "laser_red"):
-            h2_low = int(vt["red_hsv_low2"][0] if args.target == "red" else vl["red_hsv_low2"][0])
-            mask2 = cv2.inRange(hsv, np.array([h2_low, s_min, v_min]), np.array([179, s_max, v_max]))
-            mask = cv2.bitwise_or(mask, mask2)
+        h2_low = int(vt["red_hsv_low2"][0])
+        mask2 = cv2.inRange(hsv, np.array([h2_low, s_min, v_min]), np.array([179, s_max, v_max]))
+        mask = cv2.bitwise_or(mask, mask2)
         res = cv2.bitwise_and(frame, frame, mask=mask)
         ph = 480
         pw = max(160, int(round(frame.shape[1] * (ph / frame.shape[0]))))
@@ -155,8 +129,6 @@ def main() -> None:
             elif _save_hsv_to_config(cfg, args.target, low, high):
                 print(f"[HSV] 已儲存 {args.target} 至 {cfg['_meta']['config_path']}: low={low}, high={high}")
                 break
-            else:
-                print(f"[{args.target}] 請手動貼入 config.yaml -> vision_drone.marker_assist: hsv_low={low}, hsv_high={high}")
         elif key in (ord("q"), ord("Q"), 27):
             break
 

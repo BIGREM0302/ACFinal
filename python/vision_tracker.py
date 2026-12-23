@@ -30,6 +30,8 @@ class DroneVisionTracker:
         self.suppress_brighter_hole = bool(vcfg.get("suppress_brighter_hole", True))
         self.gmm_lr = float(vcfg.get("gmm_learning_rate", 0.002))
         self.static_diff_thresh = int(vcfg.get("static_diff_thresh", 18))
+        self.red_band_assist = vcfg.get("red_band_assist", False)
+        self.band_red = None
 
         self.pre_min_area = int(vcfg.get("pre_min_area_px", 15))
         self.close_radius = int(vcfg.get("morph_close_radius", 4))
@@ -39,6 +41,8 @@ class DroneVisionTracker:
 
         self.max_jump_px = float(vcfg.get("max_jump_px", 160.0))
         self.max_coast_frames = int(vcfg.get("max_coast_frames", 8))
+        self.ignore_initial_seam = vcfg.get("ignore_initial_seam", False)
+        self.seam_skipped = False
 
         ecfg = vcfg["adaptive_ema"]
         self.alpha_min = float(ecfg.get("alpha_min", 0.30))
@@ -97,6 +101,11 @@ class DroneVisionTracker:
         self._bg_raw_acc.append(gray_raw)
         self.clean_bg_gray = np.median(np.stack(self._bg_acc, axis=0), axis=0).astype(np.uint8)
         self.clean_bg_raw = np.median(np.stack(self._bg_raw_acc, axis=0), axis=0).astype(np.uint8)
+        if self.red_band_assist:
+            # Restrict extra evidence to the red board paint. A dark drone over
+            # dark red can have almost no grayscale contrast.
+            b, g, r = cv2.split(frame_bgr)
+            self.band_red = np.where(cv2.subtract(r, cv2.max(b,g)) > 42, r, 0).astype(np.uint8)
 
     @staticmethod
     def _filter_area(mask: np.ndarray, min_area: int, max_area: int = 10**9) -> np.ndarray:
@@ -137,6 +146,10 @@ class DroneVisionTracker:
         else:  # hybrid
             bw = cv2.bitwise_or(bw_gmm, bw_diff)
 
+        if self.band_red is not None:
+            red = frame_bgr[:, :, 2]
+            bw[(cv2.subtract(self.band_red, red) > 38) & (red < 100)] = 255
+
         # Lab 2 v9 white-wall shadow elimination + photometric shadow ratio + takeoff brighter-hole removal
         if self.shadow_thresh > 0:
             bw[gray_raw > self.shadow_thresh] = 0
@@ -163,17 +176,25 @@ class DroneVisionTracker:
         bw = self._filter_area(bw, self.min_area, self.max_area)
         return bw
 
-    def update(self, frame_bgr: np.ndarray, dt: float) -> DroneDetection:
+    def update(self, frame_bgr: np.ndarray, dt: float, *, launch=False) -> DroneDetection:
         """Process one frame and return filtered drone position & mask."""
         dt = max(float(dt), 1e-3)
         bw = self._segment_foreground(frame_bgr)
 
         num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(bw, connectivity=8)
         candidates = []
+        self.seam_skipped = False
         for idx in range(1, num_labels):
             area = float(stats[idx, cv2.CC_STAT_AREA])
             if self.min_area <= area <= self.max_area:
                 x, y, w, h = stats[idx, :4]
+                # Daytime R423: the board edge was ~190 x 5, the Tello ~47 x 15.
+                # During launch the silhouette may briefly merge with this line.
+                # Let the existing predictor bridge it. No filtering during a lap.
+                if (self.ignore_initial_seam and launch
+                        and ((w >= 70 and w >= 6*h) or (h >= 24 and h >= 2*w))):
+                    self.seam_skipped = True
+                    continue
                 cx, cy = centroids[idx]
                 candidates.append((area, np.array([cx, cy], dtype=np.float64), np.array([w, h], dtype=np.float64)))
 
@@ -254,3 +275,19 @@ class DroneVisionTracker:
             coasting=coasting,
             raw_wh_px=curr_raw_wh,
         )
+
+
+def calibrated_tracker(cfg, samples, reference, *, field):
+    """Start from a new background, never mix frames from a previous calibration.
+
+    R423 uses static subtraction for position and the red channel for width.
+    Both must see the same scene, after the camera has settled. Other modes
+    retain their original multi-frame learning, in particular MOG2.
+    """
+    tracker = DroneVisionTracker(cfg)
+    if field and tracker.method == "bg_diff":
+        tracker.learn_background_frame(reference)
+    else:
+        for sample in samples:
+            tracker.learn_background_frame(sample)
+    return tracker

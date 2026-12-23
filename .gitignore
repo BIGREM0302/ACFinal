@@ -1,6 +1,9 @@
-# Flight recordings & logs (heavy MP4/MAT/CSV stay local)
-logs/*
-!logs/.gitkeep
+# Local recordings and analysis outputs
+/logs/
+/latest_exp/
+*.mp4
+*.mat
+*.html
 
 # Python cache & environments
 __pycache__/
@@ -8,7 +11,6 @@ __pycache__/
 .venv/
 venv/
 
-# MATLAB autosave & OS junk
-*.asv
+# OS metadata
 Thumbs.db
 .DS_Store

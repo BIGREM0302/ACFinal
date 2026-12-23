@@ -1,6 +1,9 @@
 """Tello SDK 3.0 UDP driver and Lab1-based Dry-Run physics simulator."""
 
+import csv
 import socket
+from collections import deque
+import math
 import threading
 import time
 from typing import Dict, Any, Optional, Tuple
@@ -54,8 +57,12 @@ class TelloUDPDriver(BaseDroneDriver):
         self._state_thread: Optional[threading.Thread] = None
         self._running = False
         self._state_lock = threading.Lock()
+        self._last_state_time: Optional[float] = None
         self._cmd_lock = threading.Lock()
+        self._land_retry = threading.Event()
         self._state: Dict[str, Any] = {
+            "rc_send_errors": 0,
+            "last_rc_errno": 0,
             "bat": 100,
             "h": 0,
             "tof": 0,
@@ -70,6 +77,30 @@ class TelloUDPDriver(BaseDroneDriver):
         self.is_flying = False
         self.takeoff_pending = False
         self._takeoff_ok: Optional[bool] = None
+        self._events = []
+        self._event_lock = threading.Lock()
+        self._generation = 0
+        self.takeoff_attempted = False
+        self.takeoff_result = ""
+        self._last_rc_send = None
+        self._rc_count = 0
+        self._rc_gap_ms = 0.
+        self.early_lap = None  # only set by an explicit full-lap Z selection
+        self._motion_sent = False
+
+    def _event(self, kind, command, detail="", peer=None):
+        with self._event_lock:
+            self._events.append((time.perf_counter(),kind,command,str(detail)[:160],
+                                 peer[0] if peer else "",peer[1] if peer else ""))
+
+    def save_command_log(self, path, video_start):
+        with self._event_lock:
+            events = list(self._events)
+        with path.open("w", newline="", encoding="utf8") as f:
+            w = csv.writer(f)
+            w.writerow(("video_s","event","command","detail","peer_ip","peer_port"))
+            for when,*row in events:
+                w.writerow((round(when-video_start,6),*row))
 
     def connect(self) -> bool:
         # Check if PC has an IP on the Tello subnet (192.168.10.x) when using default IP
@@ -114,7 +145,7 @@ class TelloUDPDriver(BaseDroneDriver):
         ok = False
         for attempt in range(1, 4):
             resp = self._send_command("command", wait_timeout=1.5)
-            if resp is not None and "ok" in resp.lower():
+            if resp == "ok":
                 ok = True
                 break
             print(f"[Tello] 第 {attempt}/3 次握手無回應 (response={resp})...")
@@ -133,7 +164,8 @@ class TelloUDPDriver(BaseDroneDriver):
     def _state_loop(self) -> None:
         while self._running and self.state_sock is not None:
             try:
-                data, _ = self.state_sock.recvfrom(1024)
+                data, peer = self.state_sock.recvfrom(1024)
+                stamp = time.perf_counter()
                 text = data.decode("utf-8", errors="ignore").strip()
                 parsed = {}
                 for item in text.split(";"):
@@ -144,39 +176,132 @@ class TelloUDPDriver(BaseDroneDriver):
                         except ValueError:
                             pass
                 if parsed:
+                    if self.early_lap is not None and peer[0] == self.ip:
+                        self.early_lap.state(stamp,parsed)
                     with self._state_lock:
                         self._state.update(parsed)
+                        self._last_state_time = time.monotonic()
                         self._state["connected"] = True
             except socket.timeout:
                 continue
             except OSError:
                 break
 
-    def _send_command(self, cmd: str, wait_timeout: float | None = None) -> Optional[str]:
-        if self.cmd_sock is None:
+    def _read_pending(self, sock, command, limit=32):
+        """Record already queued UDP packets before sending a new transaction."""
+        sock.settimeout(0.)
+        for _ in range(limit):
+            try:
+                data, peer = sock.recvfrom(1024)
+            except (BlockingIOError, socket.timeout):
+                break
+            except OSError as exc:
+                self._event("drain_error",command,exc)
+                break
+            self._event("queued_before_send",command,data.decode("utf8","replace").strip(),peer)
+
+
+    def _send_command(self, cmd: str, wait_timeout: float | None = None,
+                      generation=None) -> Optional[str]:
+        sock = self.cmd_sock
+        if sock is None:
             return None
         with self._cmd_lock:
-            old_to = self.cmd_sock.gettimeout()
-            if wait_timeout is not None:
-                self.cmd_sock.settimeout(wait_timeout)
+            old_to = sock.gettimeout()
+            early = self.early_lap if cmd == "takeoff" else None
             try:
-                self.cmd_sock.sendto(cmd.encode("utf-8"), (self.ip, self.cmd_port))
-                data, _ = self.cmd_sock.recvfrom(1024)
-                return data.decode("utf-8", errors="ignore").strip()
+                self._read_pending(sock, cmd)
+                if generation is not None and generation != self._generation:
+                    return None
+                sock.settimeout(wait_timeout or old_to or self.timeout)
+                sock.sendto(cmd.encode("utf-8"), (self.ip, self.cmd_port))
+                self._event("sent",cmd)
+                if early is not None:
+                    early.begin(time.perf_counter())
+                deadline = time.monotonic() + (wait_timeout or old_to or self.timeout)
+                while True:
+                    if generation is not None and generation != self._generation:
+                        return None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout()
+                    # Don't hold the command lock for the full takeoff timeout
+                    # if the operator requests landing while awaiting the ACK.
+                    if cmd == "land" and self._land_retry.is_set():
+                        self._land_retry.clear()
+                        sock.sendto(b"land", (self.ip, self.cmd_port))
+                        self._event("manual_resend",cmd)
+                    poll = .10
+                    sock.settimeout(min(poll,remaining) if generation is not None else remaining)
+                    try:
+                        data, peer = sock.recvfrom(1024)
+                    except socket.timeout:
+                        if generation is None:
+                            raise
+                        continue
+                    raw = data.decode("utf8","replace").strip()
+                    reply = raw.lower()
+                    # A numeric battery reply must not consume a takeoff ACK.
+                    if peer != (self.ip,self.cmd_port):
+                        self._event("other_source",cmd,raw,peer)
+                        continue
+                    if reply.startswith(("error","out of range","unknown command")):
+                        mixed = early is not None and early.finish()
+                        self._event("candidate" if mixed else "rejected",cmd,raw,peer)
+                        return reply
+                    if cmd == "battery?":
+                        valid = reply.isascii() and reply.isdigit() and 0 <= int(reply) <= 100
+                    elif cmd.endswith("?"):
+                        valid = bool(reply)
+                    else:
+                        valid = reply == "ok"
+                    if valid:
+                        mixed = early is not None and early.finish()
+                        self._event("candidate" if mixed else "reply",cmd,raw,peer)
+                        return reply
+                    self._event("unexpected_reply",cmd,raw,peer)
             except socket.timeout:
+                self._event("timeout",cmd)
                 return None
-            except OSError:
+            except OSError as exc:
+                self._event("io_error",cmd,exc)
                 return None
             finally:
+                if early is not None:
+                    early.finish()
                 try:
-                    self.cmd_sock.settimeout(old_to)
+                    sock.settimeout(old_to)
                 except OSError:
                     pass
 
     def takeoff(self) -> bool:
+        return self._takeoff(self._generation)
+
+    def try_early_lap(self, captured, offset_cm, width, ref):
+        early = self.early_lap
+        if (early is None or not self.takeoff_pending or self.is_flying):
+            return False
+        if not early.claim(time.perf_counter(),captured,offset_cm,width,ref):
+            return False
+        # Flight was observed. Keep the SDK transaction independent and never
+        # synthesize a successful takeoff response or issue an extra up command.
+        self.is_flying = True
+        self._event("early_handoff","takeoff",f"{early.claimed_at-early.sent_at:.4f}")
+        return True
+
+    def _takeoff(self, generation) -> bool:
         print("[Tello] 發送 takeoff 指令...")
-        resp = self._send_command("takeoff", wait_timeout=10.0)
-        ok = resp is not None and "ok" in resp.lower()
+        self.takeoff_attempted = True
+        resp = self._send_command("takeoff", wait_timeout=10.0, generation=generation)
+        if generation != self._generation:
+            self._event("cancelled","takeoff",resp)
+            return False
+        if self.early_lap is not None and self.early_lap.claimed_at is not None:
+            self.takeoff_result = "candidate_" + resp if resp else "no_ack"
+            print(f"[Tello] Early lap active. Overlapping response: {self.takeoff_result}")
+            return False
+        self.takeoff_result = resp or "no_ack"
+        ok = resp == "ok"
         if ok:
             self.is_flying = True
         print(f"[Tello] takeoff 回應：{resp}")
@@ -184,33 +309,50 @@ class TelloUDPDriver(BaseDroneDriver):
 
     def takeoff_async(self, initial_up_cm: int = 0) -> None:
         """Send takeoff in background thread so camera tracking and HUD never freeze."""
-        if self.is_flying or self.takeoff_pending:
+        if self.is_flying or self.takeoff_pending or self.takeoff_attempted:
             return
+        self.takeoff_attempted = True
+        generation = self._generation
+        self._event("requested","takeoff")
         self.takeoff_pending = True
         self._takeoff_ok = None
 
         def _worker() -> None:
             try:
-                ok = self.takeoff()
-                if ok and initial_up_cm >= 20:
-                    self.move_up(initial_up_cm)
+                ok = self._takeoff(generation)
+                if ok and initial_up_cm >= 20 and generation == self._generation:
+                    self.move_up(initial_up_cm, generation=generation)
                 self._takeoff_ok = ok
             finally:
                 self.takeoff_pending = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def retry_pending_land(self):
+        """Only used on an explicit L press in the landing view."""
+        self._land_retry.set()
+
     def land(self) -> bool:
+        self._land_retry.clear()
+        if self.early_lap is not None:
+            self.early_lap.finish()
+        self._generation += 1
+        generation = self._generation
+        self._event("requested","land")
         self.send_rc(0, 0, 0, 0)
         time.sleep(0.05)
         print("[Tello] 發送 land 指令...")
-        resp = self._send_command("land", wait_timeout=8.0)
+        resp = self._send_command("land", wait_timeout=8.0, generation=generation)
         self.is_flying = False
         self.takeoff_pending = False
         print(f"[Tello] land 回應：{resp}")
-        return resp is not None and "ok" in resp.lower()
+        return resp == "ok"
 
     def emergency(self) -> None:
+        if self.early_lap is not None:
+            self.early_lap.finish()
+        self._generation += 1
+        self._event("requested","emergency")
         print("[Tello] !!! 緊急斷電 emergency !!!")
         if self.cmd_sock is not None:
             try:
@@ -220,9 +362,9 @@ class TelloUDPDriver(BaseDroneDriver):
         self.is_flying = False
         self.takeoff_pending = False
 
-    def move_up(self, cm: int) -> bool:
+    def move_up(self, cm: int, generation=None) -> bool:
         cm = int(max(20, min(500, cm)))
-        resp = self._send_command(f"up {cm}", wait_timeout=6.0)
+        resp = self._send_command(f"up {cm}", wait_timeout=6.0, generation=generation)
         return resp is not None and "ok" in resp.lower()
 
     def send_rc(self, a: int, b: int, c: int, d: int) -> None:
@@ -235,12 +377,40 @@ class TelloUDPDriver(BaseDroneDriver):
         msg = f"rc {a} {b} {c} {d}".encode("utf-8")
         try:
             self.cmd_sock.sendto(msg, (self.ip, self.cmd_port))
-        except OSError:
-            pass
+            when = time.perf_counter()
+            if self._last_rc_send is not None:
+                self._rc_gap_ms = (when-self._last_rc_send)*1000
+            self._last_rc_send = when
+            self._rc_count += 1
+            if self._rc_count == 1:
+                self._event("first_sent","rc",msg)
+            if self.early_lap is not None and not self._motion_sent and any((a,b,c,d)):
+                self._motion_sent = True
+                self._event("first_nonzero","rc",msg)
+            # Some firmwares report RC errors asynchronously. Never steal
+            # replies from a synchronous command or block the control loop.
+            if self._rc_count % 3 == 0 and self._cmd_lock.acquire(blocking=False):
+                try:
+                    timeout = self.cmd_sock.gettimeout()
+                    try:
+                        self._read_pending(self.cmd_sock, "rc", limit=8)
+                    finally:
+                        self.cmd_sock.settimeout(timeout)
+                finally:
+                    self._cmd_lock.release()
+        except OSError as exc:
+            self._event("send_error","rc",exc)
+            with self._state_lock:
+                self._state["rc_send_errors"] += 1
+                self._state["last_rc_errno"] = getattr(exc, "winerror", None) or exc.errno or -1
 
     def get_state(self) -> Dict[str, Any]:
         with self._state_lock:
-            return dict(self._state)
+            state = dict(self._state)
+            state.update(rc_packets_sent=self._rc_count,rc_gap_ms=self._rc_gap_ms)
+            if self._last_state_time is not None:
+                state["state_age_ms"] = (time.monotonic() - self._last_state_time) * 1000
+            return state
 
     def close(self) -> None:
         if self.is_flying:
@@ -280,6 +450,31 @@ class _SecondOrderPlant:
         return self.y
 
 
+class FieldVelocity:
+    """Delayed first-order speed response, fitted to the R423 camera plane."""
+    def __init__(self, gain, delay_s, tau_s, power=1.):
+        self.gain, self.delay_s, self.tau_s = gain, delay_s, tau_s
+        self.power = power
+        self.reset()
+
+    def reset(self):
+        self.clock = self.command = self.y = 0.
+        self.pending = deque()
+
+    def step(self, value, dt):
+        if self.power != 1.:
+            # 18:55 M fits. Gain is measured at RC 30, with lower response
+            # to small commands. Keep the original linear model for A-M.
+            value = math.copysign(30.*(abs(value)/30.)**self.power,value)
+        self.pending.append((self.clock+self.delay_s,value))
+        while self.pending and self.pending[0][0] <= self.clock+1e-9:
+            self.command = self.pending.popleft()[1]
+        self.clock += dt
+        alpha = -math.expm1(-dt/self.tau_s)
+        self.y += alpha*(self.gain*self.command-self.y)
+        return self.y
+
+
 class SimulatedTelloDriver(BaseDroneDriver):
     """Dry-Run drone simulator driven by Lab 1 identified 2nd-order dynamics + velocity integration."""
 
@@ -294,11 +489,25 @@ class SimulatedTelloDriver(BaseDroneDriver):
         self.vy_filter = _SecondOrderPlant(gy_den[2], gy_den[1], gy_den[2])
         self.vz_filter = _SecondOrderPlant(gz_den[2], gz_den[1], gz_den[2])
         self.rc_to_vel = float(ref.get("sim_rc_to_vel_cm_s", 1.4))
+        self.field_response = bool(ref.get("field_response", False))
+        self.drift_x = float(ref.get("sim_drift_x_cm_s",0.)) if self.field_response else 0.
+        self.drift_z = float(ref.get("sim_drift_z_cm_s",0.)) if self.field_response else 0.
+        self.field_residual = ()
+        if self.field_response:
+            from pathlib import Path
+            self.field_residual = np.loadtxt(Path(__file__).with_name("sim_velocity.csv"),
+                                             delimiter=",", ndmin=2)
+            self.vx_filter = FieldVelocity(*ref["sim_x_response"])
+            self.vz_filter = FieldVelocity(*ref["sim_z_response"])
         self.noise_cm = float(ref.get("sim_noise_cm", 0.3))
 
         # 3D depth-axis (Y) drift simulation for testing monocular bbox-width depth_hold
         self.depth_disturb_enabled = bool(ref.get("sim_depth_disturbance_enabled", False))
-        self.depth_ref_cm = float(ref.get("sim_depth_ref_cm", 220.0))
+        self.depth_ref_cm = float(ref.get("sim_depth_ref_cm", 415.0))
+        self.span_at_415_px = float(ref.get("sim_span_at_415_px", 43.5))
+        if not (np.isfinite(self.depth_ref_cm) and self.depth_ref_cm > 0
+                and np.isfinite(self.span_at_415_px) and self.span_at_415_px > 0):
+            raise ValueError("Simulation depth and span must be finite and positive")
         self.depth_wind_cm_s = float(ref.get("sim_depth_wind_cm_s", 10.0))
         self.depth_cm = self.depth_ref_cm
         self._depth_gust = 0.0
@@ -314,7 +523,7 @@ class SimulatedTelloDriver(BaseDroneDriver):
 
     def set_initial_position_cm(self, x_cm: float, y_cm: float) -> None:
         self.x_cm = float(x_cm)
-        self.y_cm = float(y_cm)
+        self.y_cm = float(y_cm) - float(self.cfg["lab1_lab3_reference"].get("sim_initial_offset_cm",0.))
 
     def connect(self) -> bool:
         return True
@@ -327,6 +536,9 @@ class SimulatedTelloDriver(BaseDroneDriver):
         self._flight_elapsed_s = 0.0
         self.vy_filter.y = 0.0
         self.vy_filter.dy = 0.0
+        if self.field_response:
+            self.vx_filter.reset()
+            self.vz_filter.reset()
         self.last_t = time.perf_counter()
         return True
 
@@ -361,7 +573,10 @@ class SimulatedTelloDriver(BaseDroneDriver):
         """Return pinhole perspective scale factor (D_ref / D_current): >1 closer to camera, <1 closer to wall."""
         if not self.depth_disturb_enabled:
             return 1.0
-        return float(max(0.65, min(1.55, self.depth_ref_cm / max(80.0, self.depth_cm))))
+        return self.depth_ref_cm / self.depth_cm
+
+    def projected_span_px(self) -> float:
+        return self.span_at_415_px * 415. / self.depth_cm
 
     def step_physics(self) -> Tuple[float, float]:
         """Advance simulated 3D drone position (X right, Z down on image plane, Y depth from camera)."""
@@ -379,11 +594,17 @@ class SimulatedTelloDriver(BaseDroneDriver):
         rc_z = c * int(axis_map["z_sign"])  # in image y-down cm
 
         # Pass RC commands through Lab 1 2nd-order velocity dynamics
-        vx = self.vx_filter.step(rc_x * self.rc_to_vel, dt)
-        vz = self.vz_filter.step(rc_z * self.rc_to_vel, dt)
+        factor = 1. if self.field_response else self.rc_to_vel
+        vx = self.vx_filter.step(rc_x * factor, dt)
+        vz = self.vz_filter.step(rc_z * factor, dt)
+        sample = int(self._flight_elapsed_s/.2)
+        if sample < len(self.field_residual):
+            dx, dz = self.field_residual[sample]
+            vx += dx
+            vz += dz
 
-        self.x_cm += vx * dt
-        self.y_cm += vz * dt
+        self.x_cm += (vx+self.drift_x) * dt
+        self.y_cm += (vz+self.drift_z) * dt
 
         # Simulate Y-axis depth drift & Lab 1 Gy(s) pitch response (+rc_y moves toward wall -> increases depth_cm)
         if self.depth_disturb_enabled:
@@ -399,7 +620,10 @@ class SimulatedTelloDriver(BaseDroneDriver):
                 self._depth_gust = 0.90 * self._depth_gust + float(np.random.normal(0.0, 0.15 * w_mag))
                 self._depth_gust = max(-gust_lim, min(gust_lim, self._depth_gust))
                 wind_cm_s = ramp * (self.depth_wind_cm_s + self._depth_gust)
-            self.depth_cm = float(max(110.0, min(330.0, self.depth_cm + (vy_cmd + wind_cm_s) * dt)))
+            # Relative numerical bounds, not obstacles. The old 110..330 clamp
+            # teleported any reference above 330 cm on the first physics step.
+            depth = self.depth_cm + (vy_cmd + wind_cm_s) * dt
+            self.depth_cm = max(.5*self.depth_ref_cm, min(1.5*self.depth_ref_cm, depth))
 
         noisy_x = self.x_cm + float(np.random.normal(0.0, self.noise_cm))
         noisy_y = self.y_cm + float(np.random.normal(0.0, self.noise_cm))

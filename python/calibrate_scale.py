@@ -28,7 +28,7 @@ def load_calibration_frame(cfg: dict):
     elif isinstance(src, str) and Path(src).suffix.lower() in IMAGE_EXTS:
         frame = load_photo_resized(src, max_w, max_h)
     else:
-        cap = open_camera_capture(src, cfg)
+        cap = open_camera_capture(src, cfg, preflight=True)
         ret, frame = cap.read()
         cap.release()
         if not ret or frame is None:

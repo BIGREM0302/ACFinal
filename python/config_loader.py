@@ -45,8 +45,28 @@ def apply_camera_transforms(frame, cfg: Dict[str, Any]):
     return frame
 
 
-def open_camera_capture(src: int | str, cfg: Dict[str, Any], warmup_reads: int = 8, allow_fail: bool = False):
-    """Open cv2.VideoCapture with Windows DirectShow support, MJPG, buffer=1, and target resolution."""
+def open_camera_capture(src: int | str, cfg: Dict[str, Any], warmup_reads: int = 8,
+                        allow_fail: bool = False, *, preflight: bool = False):
+    """Run optional startup recovery only for a physical camera, before handoff."""
+    if not preflight or not isinstance(src, int):
+        return _open_camera_once(src, cfg, warmup_reads, allow_fail)
+
+    from camera_health import open_checked_camera
+
+    def open_once():
+        return _open_camera_once(src, cfg, warmup_reads, allow_fail=True)
+
+    target = float(cfg.get("camera", {}).get("fps", 30))
+    cap, history = open_checked_camera(open_once, target)
+    cfg.setdefault("project", {})["camera_preflight"] = history
+    if not cap.isOpened() and not allow_fail:
+        cap.release()
+        raise RuntimeError(f"無法開啟 USB 攝影機 #{src}，請檢查 camera.index 或 USB 連線。")
+    return cap
+
+
+def _open_camera_once(src, cfg, warmup_reads, allow_fail):
+    """Request the target resolution, frame rate and MJPG from the camera."""
     import os
     import cv2
 
@@ -62,11 +82,19 @@ def open_camera_capture(src: int | str, cfg: Dict[str, Any], warmup_reads: int =
                 return cap
             cap.release()
             raise RuntimeError(f"無法開啟 USB 攝影機 #{src}，請檢查 camera.index 或 USB 連線。")
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+        if not use_dshow:
+            cap.set(cv2.CAP_PROP_FOURCC, mjpg)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(cam_cfg.get("width", 1280)))
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(cam_cfg.get("height", 720)))
         cap.set(cv2.CAP_PROP_FPS, int(cam_cfg.get("fps", 30)))
+        if use_dshow:
+            # StreamCam resets MJPG to YUY2 when switching from 640x480 to 720p.
+            # Select the intended format after DirectShow commits the size and rate.
+            cap.set(cv2.CAP_PROP_FOURCC, mjpg)
+            if cap.get(cv2.CAP_PROP_FOURCC) != mjpg:
+                print("[Camera] 驅動未採用 MJPG，請確認實際畫面更新率。", flush=True)
         for _ in range(warmup_reads):
             cap.read()
         print(f"[Camera] 攝影機 #{src} 開啟完成！", flush=True)

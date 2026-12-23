@@ -1,17 +1,4 @@
-"""Wall map reference extraction (Unified Closed-Loop Theme 1 & Open-Path Theme 2 + Blue Zones + Laser Spot).
-
-Design:
-- Theme 1 (`mode="theme1"`): Topology-driven closed-loop centerline extraction for ANY closed
-  red track (circle, square, perspective-tilted board, ellipse, polygon, etc.).
-  Uses the medial zero-level-set (`d_out == d_in`) of the red band, optionally snapped directly
-  onto the internal white centerline when present. Zero hardcoded geometry, zero BFS.
-- Theme 2 (`mode="theme2_race"`): Open-path centerline extraction via Zhang-Suen thinning +
-  iterative spur pruning + heading-guided chain walk (zero BFS) + optional white-line snap.
-- Both modes share the same resampling and band-constrained corner-smoothing (filleting) stage,
-  rounding sharp 90-degree turns into faster racing-line arcs guaranteed to remain inside the
-  red track band.
-"""
-
+"""Circle extraction from the red band and its white centerline."""
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Tuple, List
 import cv2
@@ -23,21 +10,14 @@ class SceneReference:
     waypoints_px: np.ndarray  # (N, 2) ordered path points (x, y) in pixels
     closed_loop: bool
     red_mask: np.ndarray
-    zone_b_px: Optional[Tuple[float, float]] = None
-    zone_c_px: Optional[Tuple[float, float]] = None
-    zone_b_bbox: Optional[Tuple[int, int, int, int]] = None
-    zone_c_bbox: Optional[Tuple[int, int, int, int]] = None
-    obstacle_bbox: Optional[Tuple[int, int, int, int]] = None
     circle_params: Optional[Tuple[float, float, float]] = None  # optional (cx, cy, r_px) if circular
     notes: List[str] = field(default_factory=list)
 
 
 def normalize_mode(mode: str) -> str:
-    """Normalize mode aliases to canonical 'theme1' (closed loop) or 'theme2_race' (open track)."""
-    m = str(mode).strip().lower()
-    if m in ("theme2", "theme2_race", "race", "open"):
-        return "theme2_race"
-    return "theme1"
+    if mode != "theme1":
+        raise ValueError("Only the circle mission is available.")
+    return mode
 
 
 def _polyline_length_px(pts: np.ndarray, closed: bool) -> float:
@@ -82,58 +62,6 @@ def _resample_by_spacing(
     else:
         num_points = max(12, int(fallback_num_points))
     return _resample_polyline(pts, num_points, closed=closed)
-
-
-def _zhang_suen_thinning(binary_img: np.ndarray) -> np.ndarray:
-    """Fast pure-NumPy Zhang-Suen morphological thinning on a 0/1 uint8 mask."""
-    img = (binary_img > 0).astype(np.uint8)
-    changed = True
-    while changed:
-        changed = False
-        for step in (0, 1):
-            P2 = img[:-2, 1:-1]
-            P3 = img[:-2, 2:]
-            P4 = img[1:-1, 2:]
-            P5 = img[2:, 2:]
-            P6 = img[2:, 1:-1]
-            P7 = img[2:, :-2]
-            P8 = img[1:-1, :-2]
-            P9 = img[:-2, :-2]
-            center = img[1:-1, 1:-1]
-
-            B = P2 + P3 + P4 + P5 + P6 + P7 + P8 + P9
-            A = (
-                ((P2 == 0) & (P3 == 1)).astype(np.uint8)
-                + ((P3 == 0) & (P4 == 1)).astype(np.uint8)
-                + ((P4 == 0) & (P5 == 1)).astype(np.uint8)
-                + ((P5 == 0) & (P6 == 1)).astype(np.uint8)
-                + ((P6 == 0) & (P7 == 1)).astype(np.uint8)
-                + ((P7 == 0) & (P8 == 1)).astype(np.uint8)
-                + ((P8 == 0) & (P9 == 1)).astype(np.uint8)
-                + ((P9 == 0) & (P2 == 1)).astype(np.uint8)
-            )
-            if step == 0:
-                cond = (
-                    (center == 1)
-                    & (B >= 2)
-                    & (B <= 6)
-                    & (A == 1)
-                    & ((P2 * P4 * P6) == 0)
-                    & ((P4 * P6 * P8) == 0)
-                )
-            else:
-                cond = (
-                    (center == 1)
-                    & (B >= 2)
-                    & (B <= 6)
-                    & (A == 1)
-                    & ((P2 * P4 * P8) == 0)
-                    & ((P2 * P6 * P8) == 0)
-                )
-            if np.any(cond):
-                center[cond] = 0
-                changed = True
-    return (img * 255).astype(np.uint8)
 
 
 def extract_red_masks(frame_bgr: np.ndarray, tcfg: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
@@ -405,168 +333,6 @@ def _extract_closed_band_centerline(
     return pts, band_mask, white_hits
 
 
-def _extract_open_band_centerline(
-    band_mask: np.ndarray,
-    raw_red_mask: np.ndarray,
-    start_hint_xy: Tuple[float, float],
-    end_hint_xy: Optional[Tuple[float, float]],
-    px2cm: float,
-    spacing_cm: float,
-    fallback_num_points: int,
-) -> Tuple[np.ndarray, int]:
-    """Extract ordered centerline of an open red band via thinning + spur pruning + chain walk (no BFS)."""
-    h, w = band_mask.shape
-    scale = 1.0
-    work = band_mask
-    if max(h, w) > 360:
-        scale = 360.0 / max(h, w)
-        work = cv2.resize(band_mask, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_NEAREST)
-
-    work = cv2.morphologyEx(work, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-    dt = cv2.distanceTransform(work, cv2.DIST_L2, 5)
-    band_hw = float(np.percentile(dt[dt > 0], 80)) if np.any(dt > 0) else 8.0
-
-    skel = _zhang_suen_thinning(work)
-    ys, xs = np.where(skel > 0)
-    if len(xs) < 10:
-        return np.empty((0, 2), dtype=np.float64), 0
-
-    pts = np.column_stack([xs, ys])
-    coord_to_idx = {(int(x), int(y)): i for i, (x, y) in enumerate(pts)}
-    adj: List[List[int]] = [[] for _ in range(len(pts))]
-    neighbors = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
-    for i, (x, y) in enumerate(pts):
-        for dx, dy in neighbors:
-            j = coord_to_idx.get((int(x + dx), int(y + dy)))
-            if j is not None:
-                adj[i].append(j)
-
-    sx, sy = start_hint_xy[0] * scale, start_hint_xy[1] * scale
-    start_idx = int(np.argmin(np.sum((pts - np.array([sx, sy])) ** 2, axis=1)))
-    if end_hint_xy is not None:
-        ex, ey = end_hint_xy[0] * scale, end_hint_xy[1] * scale
-        end_idx = int(np.argmin(np.sum((pts - np.array([ex, ey])) ** 2, axis=1)))
-    else:
-        end_idx = -1
-
-    # 1. Iterative spur pruning: remove short degree-1 corner/end spurs without touching start/end branches
-    spur_max = max(8, int(round(2.2 * band_hw)))
-    active = np.ones(len(pts), dtype=bool)
-    for _ in range(8):
-        removed_any = False
-        leaves = [i for i in range(len(pts)) if active[i] and sum(1 for nb in adj[i] if active[nb]) == 1]
-        for leaf in leaves:
-            if not active[leaf] or leaf == start_idx or leaf == end_idx:
-                continue
-            chain = [leaf]
-            prev = -1
-            cur = leaf
-            hit_junction = False
-            protected = False
-            while len(chain) <= spur_max:
-                nbs = [nb for nb in adj[cur] if active[nb] and nb != prev]
-                if len(nbs) == 0:
-                    break
-                if len(nbs) >= 2:
-                    hit_junction = True
-                    break
-                nxt = nbs[0]
-                if nxt == start_idx or nxt == end_idx:
-                    protected = True
-                    break
-                chain.append(nxt)
-                prev, cur = cur, nxt
-            if hit_junction and not protected and len(chain) <= spur_max:
-                for node in chain[:-1]:  # Keep the junction pixel itself
-                    active[node] = False
-                removed_any = True
-        if not removed_any:
-            break
-
-    active_ids = np.where(active)[0]
-    if len(active_ids) < 2:
-        return np.empty((0, 2), dtype=np.float64), 0
-
-    start_idx = int(active_ids[np.argmin(np.sum((pts[active_ids] - np.array([sx, sy])) ** 2, axis=1))])
-    if end_hint_xy is not None:
-        end_idx = int(active_ids[np.argmin(np.sum((pts[active_ids] - np.array([ex, ey])) ** 2, axis=1))])
-    else:
-        end_idx = -1
-
-    # 2. Heading-guided chain walk (with DFS fallback if a stray branch ever blocks the greedy walk)
-    def _walk_greedy(src: int, dst: int) -> List[int]:
-        visited = {src}
-        path = [src]
-        cur = src
-        while cur != dst:
-            cands = [nb for nb in adj[cur] if active[nb] and nb not in visited]
-            if not cands:
-                break
-            if len(cands) == 1:
-                nxt = cands[0]
-            else:
-                if len(path) >= 4:
-                    heading = pts[cur].astype(np.float64) - pts[path[-4]].astype(np.float64)
-                    hn = float(np.linalg.norm(heading))
-                    heading = heading / hn if hn > 1e-6 else np.zeros(2)
-                else:
-                    heading = np.zeros(2)
-
-                def _score(nb: int) -> Tuple[int, float]:
-                    cont = sum(1 for nb2 in adj[nb] if active[nb2] and nb2 not in visited and nb2 != cur)
-                    v = pts[nb].astype(np.float64) - pts[cur].astype(np.float64)
-                    vn = float(np.linalg.norm(v))
-                    align = float(np.dot(v / max(1e-6, vn), heading)) if np.any(heading) else 0.0
-                    is_4 = 1.0 if vn < 1.1 else 0.0
-                    return (1 if cont > 0 or nb == dst else 0, align + 0.15 * is_4)
-
-                nxt = max(cands, key=_score)
-            visited.add(nxt)
-            path.append(nxt)
-            cur = nxt
-        return path
-
-    path_idx = _walk_greedy(start_idx, end_idx)
-
-    # If end_idx was specified and greedy walk stopped far away due to an unpruned fork, backtrack via DFS
-    if end_idx != -1 and path_idx[-1] != end_idx:
-        dist_left = float(np.linalg.norm(pts[path_idx[-1]] - pts[end_idx]))
-        if dist_left > 15.0:
-            visited_dfs = {start_idx}
-            stack: List[Tuple[int, List[int]]] = [(start_idx, [start_idx])]
-            best_path = path_idx
-            best_dist = dist_left
-            while stack:
-                u, p = stack.pop()
-                if u == end_idx:
-                    best_path = p
-                    break
-                du = float(np.linalg.norm(pts[u] - pts[end_idx]))
-                if du < best_dist:
-                    best_dist = du
-                    best_path = p
-                cands = [nb for nb in adj[u] if active[nb] and nb not in visited_dfs]
-                # Push farther candidates first so closer/aligned candidates pop first
-                cands.sort(key=lambda nb: float(np.linalg.norm(pts[nb] - pts[end_idx])), reverse=True)
-                for nb in cands:
-                    visited_dfs.add(nb)
-                    stack.append((nb, p + [nb]))
-            path_idx = best_path
-
-    ordered = pts[path_idx].astype(np.float64) / scale
-    if len(ordered) >= 7:
-        win = 7
-        kernel = np.ones(win) / win
-        pad = win // 2
-        px = np.convolve(np.pad(ordered[:, 0], pad, mode="edge"), kernel, mode="valid")
-        py = np.convolve(np.pad(ordered[:, 1], pad, mode="edge"), kernel, mode="valid")
-        ordered = np.column_stack([px, py])
-
-    ordered = _resample_by_spacing(ordered, px2cm, spacing_cm, closed=False, fallback_num_points=fallback_num_points)
-    ordered, white_hits = _snap_path_to_white_line(ordered, band_mask, raw_red_mask, closed=False)
-    return ordered, white_hits
-
-
 def _estimate_circle_params_if_circular(wps: np.ndarray) -> Optional[Tuple[float, float, float]]:
     """Return (cx, cy, r_px) if the closed trajectory is geometrically close to a circle, else None."""
     if len(wps) < 12:
@@ -580,15 +346,7 @@ def _estimate_circle_params_if_circular(wps: np.ndarray) -> Optional[Tuple[float
 
 
 def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneReference:
-    """Extract reference trajectory and Theme 2 zones from background frame.
-
-    - `theme1` (also accepts legacy `theme1_circle` / `theme1_square`):
-      Extracts ANY closed red track shape directly from the camera image (medial centerline +
-      internal white-line snap + band-safe corner rounding).
-    - `theme2_race` (also accepts `theme2`):
-      Extracts open S-track centerline (thinning + spur pruning + chain walk + band-safe corner
-      rounding) plus Blue Zones B/C and black obstacle.
-    """
+    """Extract a closed red band. The caller checks circularity before flight."""
     mode = normalize_mode(cfg["project"]["mode"])
     tcfg = cfg["vision_track"]
     px2cm = float(cfg.get("camera", {}).get("px2cm", 0.4))
@@ -604,10 +362,8 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
     contours, hierarchy = cv2.findContours(red_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
 
     if mode == "theme1":
-        direction = str(
-            tcfg.get("loop_direction", tcfg.get("circle_direction", tcfg.get("square_direction", "ccw")))
-        ).lower()
-        start_pos = str(tcfg.get("loop_start_position", tcfg.get("square_start_corner", "bottom"))).lower()
+        direction = str(tcfg.get("loop_direction", "ccw")).lower()
+        start_pos = str(tcfg.get("loop_start_position", "bottom")).lower()
 
         outer_c, hole_c = _pick_largest_closed_band(contours, hierarchy, min_track_area)
         if outer_c is not None and hole_c is not None:
@@ -660,183 +416,9 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
             notes=notes,
         )
 
-    # Theme 2: Open S-track + Blue squares (B & C) + Black obstacle
-    hsv = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2HSV)
-    blue_mask = cv2.inRange(hsv, np.array(tcfg["blue_hsv_low"], np.uint8), np.array(tcfg["blue_hsv_high"], np.uint8))
-    blue_mask = cv2.morphologyEx(blue_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    blue_cnts, _ = cv2.findContours(blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    blue_boxes = []
-    min_blue = int(tcfg.get("blue_min_area_px", 200))
-    for c in blue_cnts:
-        if cv2.contourArea(c) >= min_blue:
-            bx, by, bw, bh = cv2.boundingRect(c)
-            blue_boxes.append(((bx + bw * 0.5, by + bh * 0.5), (bx, by, bw, bh)))
-
-    blue_boxes.sort(key=lambda item: item[0][1])  # top to bottom
-    zone_b_px = blue_boxes[0][0] if len(blue_boxes) >= 1 else None
-    zone_b_bbox = blue_boxes[0][1] if len(blue_boxes) >= 1 else None
-    zone_c_px = blue_boxes[-1][0] if len(blue_boxes) >= 2 else None
-    zone_c_bbox = blue_boxes[-1][1] if len(blue_boxes) >= 2 else None
-
-    # Black obstacle detection (for visualization)
-    black_mask = cv2.inRange(
-        hsv,
-        np.array([0, 0, 0], np.uint8),
-        np.array([179, int(tcfg.get("black_s_max", 90)), int(tcfg.get("black_v_max", 65))], np.uint8),
-    )
-    black_cnts, _ = cv2.findContours(black_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    obs_bbox = None
-    min_blk = int(tcfg.get("black_min_area_px", 500))
-    blk_valid = [c for c in black_cnts if cv2.contourArea(c) >= min_blk]
-    if blk_valid:
-        obs_cnt = max(blk_valid, key=cv2.contourArea)
-        obs_bbox = cv2.boundingRect(obs_cnt)
-
-    # Largest red component for open track
-    main_cnt = None
-    if contours:
-        valid = [c for c in contours if cv2.contourArea(c) >= min_track_area]
-        if valid:
-            main_cnt = max(valid, key=cv2.contourArea)
-
-    if main_cnt is not None:
-        comp_mask = np.zeros_like(red_mask)
-        cv2.drawContours(comp_mask, [main_cnt], -1, 255, thickness=cv2.FILLED)
-        ry, rx = np.where(comp_mask > 0)
-        y_max = float(np.max(ry))
-        bottom_pts = np.column_stack([rx[ry > y_max - 25], ry[ry > y_max - 25]])
-        start_hint = (float(np.mean(bottom_pts[:, 0])), float(np.max(bottom_pts[:, 1])))
-        end_hint = zone_b_px if zone_b_px is not None else (float(np.min(rx)), float(np.min(ry)))
-
-        raw_wps, white_hits = _extract_open_band_centerline(
-            comp_mask, raw_red_mask, start_hint, end_hint, px2cm, spacing_cm, fallback_wp
-        )
-        if len(raw_wps) >= 2:
-            wps = _smooth_corners_within_band(
-                raw_wps,
-                comp_mask,
-                px2cm,
-                closed=False,
-                smooth_cm=smooth_cm,
-                max_offset_cm=max_offset_cm,
-                spacing_cm=spacing_cm,
-            )
-            n_final = len(wps)
-            actual_ds_cm = (_polyline_length_px(wps, closed=False) * px2cm) / max(1, n_final - 1)
-            src_desc = f"white-line snap ({white_hits}/{len(raw_wps)})" if white_hits > 0 else "pruned medial chain"
-            notes.append(
-                f"Theme 2 open track extracted ({n_final} pts @ {actual_ds_cm:.2f}cm, "
-                f"{src_desc}, corner_smooth={smooth_cm:.1f}cm)"
-            )
-        else:
-            wps = np.array([[w_img * 0.78, h_img * 0.85], [w_img * 0.65, h_img * 0.18]], dtype=np.float64)
-            notes.append("WARNING: S軌跡中線提取失敗，使用預設路徑。")
-    else:
-        wps = np.array(
-            [
-                [w_img * 0.82, h_img * 0.86],
-                [w_img * 0.82, h_img * 0.65],
-                [w_img * 0.62, h_img * 0.65],
-                [w_img * 0.62, h_img * 0.42],
-                [w_img * 0.82, h_img * 0.42],
-                [w_img * 0.78, h_img * 0.25],
-                [w_img * 0.62, h_img * 0.16],
-            ],
-            dtype=np.float64,
-        )
-        wps = _resample_by_spacing(wps, px2cm, spacing_cm, closed=False, fallback_num_points=fallback_wp)
-        notes.append("WARNING: 未偵測到 Theme 2 紅色軌跡，使用預設路徑。")
-
-    if zone_b_px is None:
-        zone_b_px = (float(wps[-1, 0]) - 40.0, float(wps[-1, 1]))
-        notes.append("WARNING: 未偵測到上方藍方塊 B，使用路徑終點附近預設。")
-    if zone_c_px is None:
-        zone_c_px = (w_img * 0.48, h_img * 0.78)
-        notes.append("WARNING: 未偵測到下方藍方塊 C，使用預設座標。")
-
-    return SceneReference(
-        waypoints_px=wps,
-        closed_loop=False,
-        red_mask=red_mask,
-        zone_b_px=zone_b_px,
-        zone_c_px=zone_c_px,
-        zone_b_bbox=zone_b_bbox,
-        zone_c_bbox=zone_c_bbox,
-        obstacle_bbox=obs_bbox,
-        notes=notes,
-    )
-
-
-class LaserSpotDetector:
-    """Detects red or green laser pointer dot on the wall while rejecting drone body reflections."""
-
-    def __init__(self, cfg: Dict[str, Any]):
-        lcfg = cfg["vision_laser"]
-        self.color = str(lcfg.get("color", "red")).lower()
-        self.red_low1 = np.array(lcfg["red_hsv_low1"], np.uint8)
-        self.red_high1 = np.array(lcfg["red_hsv_high1"], np.uint8)
-        self.red_low2 = np.array(lcfg["red_hsv_low2"], np.uint8)
-        self.red_high2 = np.array(lcfg["red_hsv_high2"], np.uint8)
-        self.green_low = np.array(lcfg["green_hsv_low"], np.uint8)
-        self.green_high = np.array(lcfg["green_hsv_high"], np.uint8)
-        self.min_v = int(lcfg.get("min_brightness_v", 210))
-        self.min_area = int(lcfg.get("min_area_px", 3))
-        self.max_area = int(lcfg.get("max_area_px", 650))
-        self.ema_alpha = float(lcfg.get("ema_alpha", 0.65))
-        self.ignore_r = float(lcfg.get("ignore_drone_radius_px", 35.0))
-        self.smooth_pos: Optional[np.ndarray] = None
-
-    def detect(
-        self, frame_bgr: np.ndarray, drone_px: Optional[Tuple[float, float]] = None
-    ) -> Optional[Tuple[float, float]]:
-        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        if self.color == "green":
-            mask = cv2.inRange(hsv, self.green_low, self.green_high)
-        else:
-            m1 = cv2.inRange(hsv, self.red_low1, self.red_high1)
-            m2 = cv2.inRange(hsv, self.red_low2, self.red_high2)
-            mask = cv2.bitwise_or(m1, m2)
-
-        # Require bright spot core
-        v_chan = hsv[:, :, 2]
-        mask[v_chan < self.min_v] = 0
-
-        if drone_px is not None and self.ignore_r > 0:
-            cv2.circle(mask, (int(round(drone_px[0])), int(round(drone_px[1]))), int(self.ignore_r), 0, -1)
-
-        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        best_score = -1.0
-        best_pt = None
-        for idx in range(1, num_labels):
-            area = float(stats[idx, cv2.CC_STAT_AREA])
-            if self.min_area <= area <= self.max_area:
-                cx, cy = float(centroids[idx][0]), float(centroids[idx][1])
-                ix = max(0, min(v_chan.shape[1] - 1, int(round(cx))))
-                iy = max(0, min(v_chan.shape[0] - 1, int(round(cy))))
-                score = float(v_chan[iy, ix]) + 0.1 * area
-                if score > best_score:
-                    best_score = score
-                    best_pt = np.array([cx, cy], dtype=np.float64)
-
-        if best_pt is None:
-            return None
-
-        if self.smooth_pos is None:
-            self.smooth_pos = best_pt
-        else:
-            self.smooth_pos = self.ema_alpha * best_pt + (1.0 - self.ema_alpha) * self.smooth_pos
-        return float(self.smooth_pos[0]), float(self.smooth_pos[1])
-
 
 def generate_synthetic_wall(mode: str, width: int = 1280, height: int = 720) -> np.ndarray:
-    """Create a realistic synthetic R422 wall board image for dry-run offline testing.
-
-    Supported `mode` / synthetic shape names:
-    - 'theme1' / 'theme1_circle' / 'synthetic_circle': Circle board
-    - 'theme1_square' / 'synthetic_square': Slightly perspective-tilted Square board
-    - 'synthetic_custom': Arbitrary closed polygon (rounded pentagon/tilted trapezoid)
-    - 'theme2_race' / 'theme2': Theme 2 S-track + blue boxes B/C + black obstacle
-    """
+    """Generate a circle for the offline simulator."""
     m = str(mode).strip().lower()
     img = np.full((height, width, 3), (232, 234, 236), dtype=np.uint8)
     cv2.rectangle(img, (0, int(height * 0.93)), (width, height), (145, 165, 185), -1)
@@ -844,7 +426,6 @@ def generate_synthetic_wall(mode: str, width: int = 1280, height: int = 720) -> 
     red_bgr = (35, 35, 210)
     white_bgr = (242, 244, 245)
     black_bgr = (30, 30, 30)
-    blue_bgr = (205, 130, 35)
 
     if m in ("theme1", "theme1_circle", "synthetic", "synthetic_circle"):
         center = (width // 2, int(height * 0.48))
@@ -852,66 +433,6 @@ def generate_synthetic_wall(mode: str, width: int = 1280, height: int = 720) -> 
         cv2.circle(img, center, r, red_bgr, 46)
         cv2.circle(img, center, r, white_bgr, 6)
         cv2.drawMarker(img, center, black_bgr, cv2.MARKER_CROSS, 30, 4)
-    elif m in ("theme1_square", "synthetic_square"):
-        side = int(height * 0.64)
-        x0, y0 = (width - side) // 2, int(height * 0.15)
-        # Slightly tilted quadrilateral to test perspective invariance
-        quad = np.array(
-            [
-                [x0 + 14, y0 + 6],
-                [x0 + side - 6, y0 - 8],
-                [x0 + side + 10, y0 + side + 4],
-                [x0 - 8, y0 + side + 10],
-            ],
-            dtype=np.int32,
-        )
-        cv2.polylines(img, [quad], True, red_bgr, 46)
-        cv2.polylines(img, [quad], True, white_bgr, 6)
-        cv2.drawMarker(img, (width // 2, y0 + side // 2), black_bgr, cv2.MARKER_CROSS, 30, 4)
-    elif m in ("synthetic_custom", "theme1_custom"):
-        # Arbitrary closed pentagon loop (tests full shape-agnostic Theme 1)
-        cx, cy = width // 2, int(height * 0.49)
-        r = int(height * 0.34)
-        angs = np.deg2rad([90, 18, -54, -126, -198])
-        poly = np.column_stack([cx + r * np.cos(angs), cy - r * np.sin(angs)]).astype(np.int32)
-        cv2.polylines(img, [poly], True, red_bgr, 46)
-        cv2.polylines(img, [poly], True, white_bgr, 6)
-        cv2.drawMarker(img, (cx, cy), black_bgr, cv2.MARKER_CROSS, 30, 4)
     else:
-        # Theme 2 S-track on right half + blue boxes B/C + black obstacle
-        pts = np.array(
-            [
-                [int(width * 0.80), int(height * 0.84)],
-                [int(width * 0.80), int(height * 0.66)],
-                [int(width * 0.62), int(height * 0.66)],
-                [int(width * 0.62), int(height * 0.44)],
-                [int(width * 0.80), int(height * 0.44)],
-            ],
-            dtype=np.int32,
-        )
-        cv2.polylines(img, [pts], False, red_bgr, 44)
-        cx, cy = int(width * 0.62), int(height * 0.44)
-        rx, ry = int(width * 0.18), int(height * 0.27)
-        cv2.ellipse(img, (cx, cy), (rx, ry), 0, 270, 360, red_bgr, 44)
-        cv2.rectangle(
-            img,
-            (int(width * 0.54), int(height * 0.13)),
-            (int(width * 0.60), int(height * 0.21)),
-            blue_bgr,
-            -1,
-        )
-        cv2.rectangle(
-            img,
-            (int(width * 0.43), int(height * 0.26)),
-            (int(width * 0.58), int(height * 0.33)),
-            black_bgr,
-            -1,
-        )
-        cv2.rectangle(
-            img,
-            (int(width * 0.43), int(height * 0.74)),
-            (int(width * 0.49), int(height * 0.82)),
-            blue_bgr,
-            -1,
-        )
+        raise ValueError("Expected a circle")
     return img

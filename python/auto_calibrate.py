@@ -1,6 +1,6 @@
-"""One-Click Automatic Pre-Flight Calibration (ROI + px2cm + Red/Blue HSV + Wall Lighting).
+"""One-Click Automatic Pre-Flight Calibration (ROI + px2cm + Red HSV + Wall Lighting).
 
-Automatically adapts camera ROI, pixel-to-cm scale (from known 150 cm circle/square track),
+Automatically adapts camera ROI, pixel-to-cm scale (from known 150 cm circle track),
 HSV color thresholds, and drone shadow/diff thresholds to the current venue lighting without
 manual clicking or slider dragging.
 """
@@ -40,8 +40,6 @@ class AutoCalibResult:
     red_hsv_high1: List[int]
     red_hsv_low2: List[int]
     red_hsv_high2: List[int]
-    blue_hsv_low: Optional[List[int]]
-    blue_hsv_high: Optional[List[int]]
     shadow_thresh: int
     shadow_dark_floor: int
     static_diff_thresh: int
@@ -132,43 +130,8 @@ def _adapt_red_hsv(hsv: np.ndarray, track_mask: np.ndarray, cfg: Dict[str, Any])
     return [0, s_min, v_min], [h1_max, 255, 255], [h2_min, s_min, v_min], [179, 255, 255]
 
 
-def _adapt_blue_hsv(hsv: np.ndarray, cfg: Dict[str, Any]) -> Tuple[Optional[List[int]], Optional[List[int]], List[Tuple[int, int, int, int]]]:
-    """Detect blue zones (Theme 2 B/C boxes) and return adapted HSV bounds + bboxes."""
-    seed = cv2.inRange(hsv, np.array([88, 65, 50], dtype=np.uint8), np.array([136, 255, 255], dtype=np.uint8))
-    seed = cv2.morphologyEx(seed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-    seed = cv2.morphologyEx(seed, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(seed, connectivity=8)
-    fh, fw = hsv.shape[:2]
-    img_area = float(fh * fw)
-    cands = []
-    for lbl in range(1, num_labels):
-        area = float(stats[lbl, cv2.CC_STAT_AREA])
-        if 180.0 <= area <= 0.12 * img_area:
-            cands.append((area, lbl))
-    cands.sort(reverse=True)
-    top = cands[:2]
-    if not top:
-        return None, None, []
-
-    blue_pix = np.vstack([hsv[labels == lbl] for _, lbl in top])
-    h_lo = int(max(85, min(105, round(float(np.percentile(blue_pix[:, 0], 5)) - 8.0))))
-    h_hi = int(max(118, min(140, round(float(np.percentile(blue_pix[:, 0], 95)) + 8.0))))
-    s_lo = int(max(55, min(130, round(float(np.percentile(blue_pix[:, 1], 10)) - 25.0))))
-    v_lo = int(max(45, min(120, round(float(np.percentile(blue_pix[:, 2], 10)) - 25.0))))
-    boxes = [
-        (
-            int(stats[lbl, cv2.CC_STAT_LEFT]),
-            int(stats[lbl, cv2.CC_STAT_TOP]),
-            int(stats[lbl, cv2.CC_STAT_WIDTH]),
-            int(stats[lbl, cv2.CC_STAT_HEIGHT]),
-        )
-        for _, lbl in top
-    ]
-    return [h_lo, s_lo, v_lo], [h_hi, 255, 255], boxes
-
-
 def _estimate_px2cm_from_ref(ref: SceneReference, known_cm: float, fallback_px2cm: float) -> Tuple[float, str]:
-    """Infer physical scale (cm/px) from extracted Theme 1 circle diameter or square side length."""
+    """Infer physical scale (cm/px) from extracted Theme 1 circle diameter length."""
     if not ref.closed_loop or len(ref.waypoints_px) < 12:
         return fallback_px2cm, "open-loop (kept existing px2cm)"
 
@@ -177,16 +140,6 @@ def _estimate_px2cm_from_ref(ref: SceneReference, known_cm: float, fallback_px2c
         est = float(known_cm) / diam_px
         if 0.10 <= est <= 1.20:
             return round(est, 5), f"Circle (d={diam_px:.1f}px -> {known_cm:.0f}cm)"
-
-    # Square / tilted quadrilateral: use oriented minimum-area bounding rectangle
-    pts = ref.waypoints_px.astype(np.float32)
-    (_, _), (rw, rh), _ = cv2.minAreaRect(pts)
-    if rw > 25.0 and rh > 25.0:
-        aspect = min(rw, rh) / max(rw, rh)
-        side_px = 0.5 * (rw + rh)
-        est = float(known_cm) / side_px
-        if aspect >= 0.72 and 0.10 <= est <= 1.20:
-            return round(est, 5), f"Square/Quad (side={side_px:.1f}px, aspect={aspect:.2f} -> {known_cm:.0f}cm)"
 
     return fallback_px2cm, "custom polygon (kept existing px2cm)"
 
@@ -228,26 +181,15 @@ def run_auto_calibration(
         r_lo2, r_hi2 = list(vt["red_hsv_low2"]), list(vt["red_hsv_high2"])
         notes.append("WARNING: Red track not found cleanly; kept existing Red HSV.")
 
-    # 2. Adapt Blue HSV (primarily for Theme 2 B/C zones)
-    b_lo, b_hi, blue_boxes = _adapt_blue_hsv(hsv_full, cfg)
-    if b_lo is not None:
-        notes.append(f"Blue HSV adapted ({len(blue_boxes)} zone(s)): low={b_lo}, high={b_hi}")
-
-    # 3. Auto-compute Wall ROI around track (+ blue zones in Theme 2)
+    # 3. Auto-compute Wall ROI around track
     existing_roi = list(cfg["camera"].get("roi", [0, 0, 0, 0]))
     if compute_roi and red_bbox is not None:
         x1, y1 = red_bbox[0], red_bbox[1]
         x2, y2 = red_bbox[0] + red_bbox[2], red_bbox[1] + red_bbox[3]
-        if eff_mode == "theme2_race" and blue_boxes:
-            for bx, by, bw, bh in blue_boxes:
-                x1 = min(x1, bx)
-                y1 = min(y1, by)
-                x2 = max(x2, bx + bw)
-                y2 = max(y2, by + bh)
         tw, th = max(1, x2 - x1), max(1, y2 - y1)
         pad_x = max(70, int(round(0.24 * tw)))
         pad_top = max(55, int(round(0.20 * th)))
-        pad_bot = max(90, int(round((0.35 if eff_mode == "theme2_race" else 0.28) * th)))
+        pad_bot = max(90, int(round(0.28 * th)))
         rx1 = max(0, x1 - pad_x)
         ry1 = max(0, y1 - pad_top)
         rx2 = min(fw, x2 + pad_x)
@@ -267,7 +209,7 @@ def run_auto_calibration(
         roi_bg = clean_bg
         notes.append(f"ROI kept: {new_roi}")
 
-    # 4. Extract track & auto-calibrate px2cm from known 150cm circle/square geometry
+    # 4. Extract track & auto-calibrate px2cm from known 150cm circle geometry
     tmp_cfg = copy.deepcopy(cfg)
     tmp_cfg["project"]["mode"] = eff_mode
     tmp_cfg["camera"]["roi"] = new_roi
@@ -275,9 +217,6 @@ def run_auto_calibration(
     tmp_cfg["vision_track"]["red_hsv_high1"] = r_hi1
     tmp_cfg["vision_track"]["red_hsv_low2"] = r_lo2
     tmp_cfg["vision_track"]["red_hsv_high2"] = r_hi2
-    if b_lo is not None and b_hi is not None:
-        tmp_cfg["vision_track"]["blue_hsv_low"] = b_lo
-        tmp_cfg["vision_track"]["blue_hsv_high"] = b_hi
 
     old_px2cm = float(cfg["camera"]["px2cm"])
     ref_pass1 = extract_scene_reference(roi_bg, tmp_cfg)
@@ -315,7 +254,8 @@ def run_auto_calibration(
         f"shadow_thresh={shadow_thresh}, dark_floor={shadow_dark_floor}, diff_thresh={static_diff_thresh}"
     )
 
-    ok = red_mask is not None and len(ref_final.waypoints_px) >= 12
+    ok = (red_mask is not None and ref_final.circle_params is not None
+          and not any("WARNING" in note for note in ref_final.notes))
     return AutoCalibResult(
         ok=ok,
         roi=new_roi,
@@ -324,8 +264,6 @@ def run_auto_calibration(
         red_hsv_high1=r_hi1,
         red_hsv_low2=r_lo2,
         red_hsv_high2=r_hi2,
-        blue_hsv_low=b_lo,
-        blue_hsv_high=b_hi,
         shadow_thresh=shadow_thresh,
         shadow_dark_floor=shadow_dark_floor,
         static_diff_thresh=static_diff_thresh,
@@ -344,9 +282,6 @@ def apply_auto_calibration_to_cfg(cfg: Dict[str, Any], res: AutoCalibResult, wri
     cfg["vision_track"]["red_hsv_high1"] = list(res.red_hsv_high1)
     cfg["vision_track"]["red_hsv_low2"] = list(res.red_hsv_low2)
     cfg["vision_track"]["red_hsv_high2"] = list(res.red_hsv_high2)
-    if res.blue_hsv_low is not None and res.blue_hsv_high is not None:
-        cfg["vision_track"]["blue_hsv_low"] = list(res.blue_hsv_low)
-        cfg["vision_track"]["blue_hsv_high"] = list(res.blue_hsv_high)
     cfg["vision_drone"]["shadow_thresh"] = int(res.shadow_thresh)
     cfg["vision_drone"]["shadow_dark_floor"] = int(res.shadow_dark_floor)
     cfg["vision_drone"]["static_diff_thresh"] = int(res.static_diff_thresh)
@@ -359,9 +294,6 @@ def apply_auto_calibration_to_cfg(cfg: Dict[str, Any], res: AutoCalibResult, wri
         update_yaml_scalar(path, "vision_track", "red_hsv_high1", list(res.red_hsv_high1))
         update_yaml_scalar(path, "vision_track", "red_hsv_low2", list(res.red_hsv_low2))
         update_yaml_scalar(path, "vision_track", "red_hsv_high2", list(res.red_hsv_high2))
-        if res.blue_hsv_low is not None and res.blue_hsv_high is not None:
-            update_yaml_scalar(path, "vision_track", "blue_hsv_low", list(res.blue_hsv_low))
-            update_yaml_scalar(path, "vision_track", "blue_hsv_high", list(res.blue_hsv_high))
         update_yaml_scalar(path, "vision_drone", "shadow_thresh", int(res.shadow_thresh))
         update_yaml_scalar(path, "vision_drone", "shadow_dark_floor", int(res.shadow_dark_floor))
         update_yaml_scalar(path, "vision_drone", "static_diff_thresh", int(res.static_diff_thresh))
@@ -387,7 +319,7 @@ def _load_source_frames(cfg: Dict[str, Any], num_cam_frames: int = 15) -> Tuple[
             frm = cv2.flip(frm, 1)
         return [frm], src
 
-    cap = open_camera_capture(src, cfg, warmup_reads=10)
+    cap = open_camera_capture(src, cfg, warmup_reads=10, preflight=True)
     frames: List[np.ndarray] = []
     for _ in range(num_cam_frames):
         ret, frm = cap.read()
@@ -457,9 +389,9 @@ def _render_preview(full_bg: np.ndarray, res: AutoCalibResult, no_save: bool) ->
 def main() -> None:
     parser = argparse.ArgumentParser(description="One-Click Automatic Pre-Flight Calibration (ROI + px2cm + HSV + Lighting)")
     parser.add_argument("--config", default=None)
-    parser.add_argument("--video", default=None, help="Source: camera / synthetic_circle / synthetic_square / photo path")
-    parser.add_argument("--mode", default=None, choices=["theme1", "theme2_race", "theme2", "theme1_circle", "theme1_square"])
-    parser.add_argument("--known-cm", type=float, default=150.0, help="Known Theme 1 circle diameter or square side in cm (default: 150)")
+    parser.add_argument("--video", default=None, help="Source: camera / synthetic_circle / photo path")
+    parser.add_argument("--mode", default=None, choices=["theme1"])
+    parser.add_argument("--known-cm", type=float, default=150.0, help="Known Theme 1 circle diameter in cm (default: 150)")
     parser.add_argument("--auto-save", action="store_true", help="Save immediately without waiting for GUI confirmation (one-click)")
     parser.add_argument("--no-save", action="store_true", help="Dry-run preview only; do not modify config.yaml")
     parser.add_argument("--headless", action="store_true", help="Disable GUI preview window")
