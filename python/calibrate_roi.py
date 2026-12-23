@@ -1,4 +1,4 @@
-"""Interactive ROI cropper ([x, y, w, h]) that updates camera.roi in config.yaml directly."""
+"""Interactive ROI cropper ([x, y, w, h]) that updates camera.roi in the active configuration directly."""
 
 import argparse
 from pathlib import Path
@@ -6,6 +6,7 @@ import cv2
 
 from config_loader import (
     IMAGE_EXTS,
+    calibration_wall,
     load_config,
     load_photo_resized,
     open_camera_capture,
@@ -20,9 +21,7 @@ def load_full_frame(cfg: dict):
     max_w = int(cfg["camera"]["width"])
     max_h = int(cfg["camera"]["height"])
     if isinstance(src, str) and src.lower().startswith("synthetic"):
-        from track_extractor import generate_synthetic_wall
-        shape = src if src.lower() != "synthetic" else cfg["project"]["mode"]
-        frame = generate_synthetic_wall(shape, max_w, max_h)
+        frame = calibration_wall(cfg)
     elif isinstance(src, str) and Path(src).suffix.lower() in IMAGE_EXTS:
         frame = load_photo_resized(src, max_w, max_h)
     else:
@@ -37,11 +36,11 @@ def load_full_frame(cfg: dict):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Drag ROI box on wall/track and save camera.roi to config.yaml")
+    parser = argparse.ArgumentParser(description="Drag ROI box on wall/track and save camera.roi to the active configuration")
     parser.add_argument("--config", default=None)
     parser.add_argument("--video", default=None, help="Override project.video_source (camera / synthetic / video / photo)")
     parser.add_argument("--reset", action="store_true", help="Reset camera.roi to [0, 0, 0, 0]")
-    parser.add_argument("--no-save", action="store_true", help="Practice mode without overwriting config.yaml")
+    parser.add_argument("--no-save", action="store_true", help="Practice mode without overwriting the active configuration")
     parser.add_argument("--check-only", action="store_true", help="Load frame and exit cleanly without opening GUI")
     args = parser.parse_args()
 
@@ -76,7 +75,7 @@ def main() -> None:
 
     x, y, w, h = [int(v) for v in roi]
     if w <= 10 or h <= 10:
-        print("[ROI] 未選擇有效區域，已取消（未變更 config.yaml）。")
+        print("[ROI] 未選擇有效區域，已取消（未變更設定檔）。")
         return
 
     if args.no_save:

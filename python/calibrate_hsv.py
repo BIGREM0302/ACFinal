@@ -1,4 +1,4 @@
-"""Interactive HSV calibrator for the red circle."""
+"""Interactive HSV calibrator for the red track."""
 
 import argparse
 from pathlib import Path
@@ -8,6 +8,7 @@ import numpy as np
 from config_loader import (
     IMAGE_EXTS,
     apply_camera_transforms,
+    calibration_wall,
     load_config,
     load_photo_resized,
     open_camera_capture,
@@ -22,10 +23,8 @@ def open_hsv_source(cfg: dict):
     max_w = int(cfg["camera"]["width"])
     max_h = int(cfg["camera"]["height"])
     if isinstance(src, str) and src.lower().startswith("synthetic"):
-        from track_extractor import generate_synthetic_wall
-        shape = src if src.lower() != "synthetic" else cfg["project"]["mode"]
         static_img = apply_camera_transforms(
-            generate_synthetic_wall(shape, max_w, max_h), cfg
+            calibration_wall(cfg), cfg
         )
         return None, static_img, src
     if isinstance(src, str) and Path(src).suffix.lower() in IMAGE_EXTS:
@@ -36,7 +35,7 @@ def open_hsv_source(cfg: dict):
 
 
 def _save_hsv_to_config(cfg: dict, target: str, low: list[int], high: list[int]) -> bool:
-    """Save HSV range to config.yaml when target maps to flat YAML keys; return True if saved."""
+    """Save HSV range to the active configuration when target maps to flat YAML keys; return True if saved."""
     path = cfg["_meta"]["config_path"]
     if target == "red":
         h2 = int(cfg["vision_track"]["red_hsv_low2"][0])
@@ -53,7 +52,7 @@ def main() -> None:
     parser.add_argument("--config", default=None)
     parser.add_argument("--video", default=None, help="Override project.video_source (camera / synthetic / video / photo)")
     parser.add_argument("--target", default="red", choices=["red"])
-    parser.add_argument("--no-save", action="store_true", help="Practice mode: print values on [S] without overwriting config.yaml")
+    parser.add_argument("--no-save", action="store_true", help="Practice mode: print values on [S] without overwriting the active configuration")
     parser.add_argument("--check-only", action="store_true", help="Load source and exit cleanly without opening GUI")
     args = parser.parse_args()
 

@@ -479,21 +479,32 @@ class SimulatedTelloDriver(BaseDroneDriver):
     """R423 simulation with measured X/Z response and Lab 1 pitch dynamics."""
 
     def __init__(self, cfg: Dict[str, Any], slow=False):
-        from right_sim import RightSim
-        self.right_sim = RightSim(slow=slow)
+        self.square = "square_geometry" in cfg
+        if self.square:
+            from square_sim import SquareSim
+            self.plant = SquareSim()
+        else:
+            from right_sim import RightSim
+            self.right_sim = RightSim(slow=slow)
         self.cfg = cfg
         ref = cfg["lab1_lab3_reference"]
         gy_den = ref.get("Gy_den", [1.0, 2.4, 4.0])
         # Normalized velocity response G(s) with unit DC gain: G_norm(s) = G(s) / G(0)
         self.vy_filter = _SecondOrderPlant(gy_den[2], gy_den[1], gy_den[2])
         self.rc_to_vel = float(ref.get("sim_rc_to_vel_cm_s", 1.4))
-        self.vx_filter = FieldVelocity(*ref["sim_x_response"])
-        self.vz_filter = FieldVelocity(*ref["sim_z_response"])
+        if self.square:
+            self.vx_filter, self.vz_filter = [
+                FieldVelocity(gain, delay, tau, power)
+                for delay,tau,gain,power,_,_ in self.plant.axes
+            ]
+        else:
+            self.vx_filter = FieldVelocity(*ref["sim_x_response"])
+            self.vz_filter = FieldVelocity(*ref["sim_z_response"])
         self.noise_cm = float(ref.get("sim_noise_cm", 0.3))
 
         # 3D depth-axis (Y) drift simulation for testing monocular bbox-width depth_hold
         self.depth_disturb_enabled = bool(ref.get("sim_depth_disturbance_enabled", False))
-        g = cfg["circle_geometry"]
+        g = cfg["square_geometry" if self.square else "circle_geometry"]
         self.depth_ref_cm = float(g["camera_board_cm"] - g["body_board_cm"])
         self.depth_wind_cm_s = float(ref.get("sim_depth_wind_cm_s", 10.0))
         self.depth_cm = self.depth_ref_cm
@@ -516,6 +527,16 @@ class SimulatedTelloDriver(BaseDroneDriver):
         self.last_t = time.perf_counter()
 
     def configure_projection(self, geometry):
+        if self.square:
+            self.depth_ref_cm = self.depth_cm = geometry.nominal
+            span = self.cfg["square_geometry"]["sim_span_cm"]
+            self.geometry = geometry
+            self.launch_x = geometry.start_x
+            z = -geometry.bottom
+            ends = geometry.pixels([[-span/2,z],[span/2,z]],geometry.nominal)
+            self.span_product = float(np.linalg.norm(ends[1]-ends[0]))*geometry.nominal
+            self.x_cm = self.launch_x
+            return
         # The field model was fitted to apparent centimetres on the board.
         # Convert lateral/vertical dynamics once, leaving pitch in depth cm.
         self.depth_ref_cm = self.depth_cm = geometry.nominal
@@ -535,6 +556,9 @@ class SimulatedTelloDriver(BaseDroneDriver):
         self.depth_cm = self.depth_ref_cm
         self._depth_gust = 0.0
         self._flight_elapsed_s = 0.0
+        if self.square:
+            self.plant.residual = [0.,0.]
+            self._sim_leg,self._leg_begin = 0,0.
         self.vy_filter.y = 0.0
         self.vy_filter.dy = 0.0
         self.vx_filter.reset()
@@ -542,9 +566,13 @@ class SimulatedTelloDriver(BaseDroneDriver):
         self.last_t = time.perf_counter()
         self.climb_clock = 0.
         self.last_sim_state = -1.
-        self.right_sim.started = None
-        self.x_cm = self.right_sim.x
-        self.y_cm = -self.right_sim.climb_cm[0]
+        if self.square:
+            self.x_cm = self.launch_x
+            self.y_cm = -self.plant.climb_cm[0]
+        else:
+            self.right_sim.started = None
+            self.x_cm = self.right_sim.x
+            self.y_cm = -self.right_sim.climb_cm[0]
         self.takeoff_attempted = self.takeoff_pending = True
         self.is_flying = False
         self.early_lap.begin(self.last_t)
@@ -586,9 +614,12 @@ class SimulatedTelloDriver(BaseDroneDriver):
         )
 
     def projected_span_px(self) -> float:
+        if self.square:
+            extra = self.geometry.side_growth*min(1.,abs(self.x_cm)/self.geometry.half)
+            return self.span_product*(1.+extra)/self.depth_cm
         return self.span_product / self.depth_cm
 
-    def step_physics(self, dt=None) -> Tuple[float, float]:
+    def step_physics(self, dt=None, *, leg=0) -> Tuple[float, float]:
         """Advance simulated 3D drone position (X right, Z down on image plane, Y depth from camera)."""
         now = time.perf_counter() if dt is None else self.last_t+dt
         dt = min(0.1, max(1e-3, now - self.last_t if dt is None else dt))
@@ -596,12 +627,14 @@ class SimulatedTelloDriver(BaseDroneDriver):
         if self.early_lap is not None and (self.takeoff_pending or self.is_flying):
             t = self.climb_clock
             self.climb_clock += dt
-            self.y_cm -= (np.interp(t+dt,self.right_sim.climb_s,self.right_sim.climb_cm)
-                          - np.interp(t,self.right_sim.climb_s,self.right_sim.climb_cm))
+            plant = self.plant if self.square else self.right_sim
+            if not self.square or not self.is_flying or self._flight_elapsed_s < self.vz_filter.delay_s:
+                self.y_cm -= (np.interp(t+dt,plant.climb_s,plant.climb_cm)
+                              - np.interp(t,plant.climb_s,plant.climb_cm))
             if t-self.last_sim_state >= .095:
                 self.last_sim_state = t
                 self.early_lap.state(now,self.get_state())
-            if self.takeoff_pending and t >= 4.6:
+            if self.takeoff_pending and t >= (self.plant.reply if self.square else 4.6):
                 self.early_lap.finish()
                 self.is_flying = True
                 self.takeoff_pending = False
@@ -616,11 +649,19 @@ class SimulatedTelloDriver(BaseDroneDriver):
         rc_x = a if axis_map["x_channel"] == "roll" else b
         rc_x *= int(axis_map["x_sign"])
         rc_z = c * int(axis_map["z_sign"])  # in image y-down cm
-        rc_x,rc_z,drift_x,drift_z = self.right_sim.response(elapsed,rc_x,rc_z)
-        vx = self.vx_filter.step(rc_x, dt)
-        vz = self.vz_filter.step(rc_z, dt)
-        self.x_cm += (vx+drift_x) * dt * self.plane_scale
-        self.y_cm += (vz+drift_z) * dt * self.plane_scale
+        dy = 0.
+        if self.square:
+            if self._sim_leg != leg:
+                self._sim_leg,self._leg_begin = leg,elapsed
+            dx,dy,dz = self.plant.disturbance(leg,elapsed-self._leg_begin,self.x_cm)
+            self.x_cm += (self.plant.axis(0,self.vx_filter,rc_x,dt)+dx)*dt
+            self.y_cm += (self.plant.axis(1,self.vz_filter,rc_z,dt)+dz)*dt
+        else:
+            rc_x,rc_z,drift_x,drift_z = self.right_sim.response(elapsed,rc_x,rc_z)
+            vx = self.vx_filter.step(rc_x, dt)
+            vz = self.vz_filter.step(rc_z, dt)
+            self.x_cm += (vx+drift_x) * dt * self.plane_scale
+            self.y_cm += (vz+drift_z) * dt * self.plane_scale
 
         # Simulate Y-axis depth drift & Lab 1 Gy(s) pitch response (+rc_y moves toward wall -> increases depth_cm)
         if self.depth_disturb_enabled:
@@ -638,7 +679,7 @@ class SimulatedTelloDriver(BaseDroneDriver):
                 wind_cm_s = ramp * (self.depth_wind_cm_s + self._depth_gust)
             # Relative numerical bounds, not obstacles. The old 110..330 clamp
             # teleported any reference above 330 cm on the first physics step.
-            depth = self.depth_cm + (vy_cmd + wind_cm_s) * dt
+            depth = self.depth_cm + (vy_cmd + wind_cm_s + dy) * dt
             self.depth_cm = max(.5*self.depth_ref_cm, min(1.5*self.depth_ref_cm, depth))
 
         noisy_x = self.x_cm + float(np.random.normal(0.0, self.noise_cm))
@@ -647,7 +688,12 @@ class SimulatedTelloDriver(BaseDroneDriver):
 
     def get_state(self) -> Dict[str, Any]:
         height = round(-self.y_cm)
-        tof = round(-self.y_cm+self.right_sim.tof_offset)
+        if self.square:
+            tof = height
+            if self.takeoff_pending:
+                tof = round(np.interp(self.climb_clock,self.plant.climb_s,self.plant.tof))
+        else:
+            tof = round(-self.y_cm+self.right_sim.tof_offset)
         return {
             "bat": 95,
             "h": height if self.is_flying or self.takeoff_pending else 0,

@@ -16,7 +16,7 @@ class SceneReference:
 
 def normalize_mode(mode: str) -> str:
     if mode != "theme1":
-        raise ValueError("Only the circle mission is available.")
+        raise ValueError("Expected a circle track.")
     return mode
 
 

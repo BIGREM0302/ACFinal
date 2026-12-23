@@ -1,6 +1,6 @@
 """One-Click Automatic Pre-Flight Calibration (ROI + px2cm + Red HSV + Wall Lighting).
 
-Automatically adapts camera ROI, pixel-to-cm scale (from known 150 cm circle track),
+Automatically adapts camera ROI, pixel-to-cm scale (from known 150 cm track),
 HSV color thresholds, and drone shadow/diff thresholds to the current venue lighting without
 manual clicking or slider dragging.
 """
@@ -16,17 +16,17 @@ import numpy as np
 
 from config_loader import (
     IMAGE_EXTS,
-    apply_camera_transforms,
+    calibration_wall,
     load_config,
     load_photo_resized,
     open_camera_capture,
     resolve_video_source,
     update_yaml_scalar,
 )
+import square_track
 from track_extractor import (
     SceneReference,
     extract_scene_reference,
-    generate_synthetic_wall,
     normalize_mode,
 )
 
@@ -47,6 +47,12 @@ class AutoCalibResult:
     shape_desc: str
     ref: Optional[SceneReference] = None
     notes: List[str] = field(default_factory=list)
+
+
+def _square_component(hsv):
+    red = cv2.inRange(hsv, (0,55,40), (15,255,255)) | cv2.inRange(hsv, (160,55,40), (179,255,255))
+    mask, box, _ = square_track.square_band(red)
+    return mask, box
 
 
 def _find_best_red_component(hsv: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
@@ -83,6 +89,12 @@ def _find_best_red_component(hsv: np.ndarray) -> Tuple[Optional[np.ndarray], Opt
         outline = max(contours, key=cv2.contourArea)
         fill = cv2.contourArea(outline) / (bw * bh)
         score = area * span_bonus / (1. + 12.*abs(fill - np.pi/4))
+        # A visible white stripe can split the circle into two thin bands.
+        # Prefer a curved outline even if an adjacent square has more red pixels.
+        hull = cv2.convexHull(outline)
+        polygon = cv2.approxPolyDP(hull, .021 * cv2.arcLength(hull, True), True)
+        if len(polygon) == 4:
+            score *= .1
         if score > best_score:
             best_score = score
             best_lbl = lbl
@@ -136,6 +148,11 @@ def _adapt_red_hsv(hsv: np.ndarray, track_mask: np.ndarray, cfg: Dict[str, Any])
     return [0, s_min, v_min], [h1_max, 255, 255], [h2_min, s_min, v_min], [179, 255, 255]
 
 
+def _square_scale(ref, known_cm):
+    sides = np.linalg.norm(np.roll(ref.corners_px, -1, axis=0)-ref.corners_px, axis=1)
+    return round(known_cm/sides.mean(), 6), f"Square (mean side {sides.mean():.1f}px = {known_cm:.0f}cm)"
+
+
 def _estimate_px2cm_from_ref(ref: SceneReference, known_cm: float, fallback_px2cm: float) -> Tuple[float, str]:
     """Infer physical scale (cm/px) from extracted Theme 1 circle diameter length."""
     if not ref.closed_loop or len(ref.waypoints_px) < 12:
@@ -161,7 +178,8 @@ def run_auto_calibration(
     if not frames:
         raise ValueError("Auto-calibration requires at least one frame.")
 
-    eff_mode = normalize_mode(mode if mode is not None else cfg["project"]["mode"])
+    normalize = square_track.normalize_mode if "square_geometry" in cfg else normalize_mode
+    eff_mode = normalize(mode if mode is not None else cfg["project"]["mode"])
     notes: List[str] = []
 
     if len(frames) == 1:
@@ -177,7 +195,9 @@ def run_auto_calibration(
     hsv_full = cv2.cvtColor(clean_bg, cv2.COLOR_BGR2HSV)
 
     # 1. Locate red track & adapt Red HSV
-    red_mask, red_bbox = _find_best_red_component(hsv_full)
+    square = "square_geometry" in cfg
+    find = _square_component if square else _find_best_red_component
+    red_mask, red_bbox = find(hsv_full)
     vt = cfg["vision_track"]
     if red_mask is not None and red_bbox is not None:
         r_lo1, r_hi1, r_lo2, r_hi2 = _adapt_red_hsv(hsv_full, red_mask, cfg)
@@ -193,14 +213,13 @@ def run_auto_calibration(
         x1, y1 = red_bbox[0], red_bbox[1]
         x2, y2 = red_bbox[0] + red_bbox[2], red_bbox[1] + red_bbox[3]
         tw, th = max(1, x2 - x1), max(1, y2 - y1)
-        pad_x = max(70, int(round(0.26 * tw)))
-        pad_top = max(55, int(round(0.25 * th)))
-        # Leave room for the near-plane ground projection and the airframe.
-        pad_bot = max(90, int(round(0.55 * th)))
+        pad_x = max(70, int(round((.24 if square else .26) * tw)))
+        pad_top = max(55, int(round((.20 if square else .25) * th)))
+        pad_bot = max(90, int(round(.55 * th)))
         rx1 = max(0, x1 - pad_x)
         ry1 = max(0, y1 - pad_top)
         rx2 = min(fw, x2 + pad_x)
-        ry2 = min(fh, y2 + pad_bot)
+        ry2 = fh if square else min(fh, y2 + pad_bot)
         rw, rh = rx2 - rx1, ry2 - ry1
         # If padded ROI covers almost the whole frame already, keep [0, 0, 0, 0] (full frame)
         if rw >= int(fw * 0.90) and rh >= int(fh * 0.90):
@@ -212,11 +231,12 @@ def run_auto_calibration(
             roi_bg = clean_bg[ry1:ry2, rx1:rx2]
             notes.append(f"ROI auto-cropped: {new_roi} from {fw}x{fh}")
     else:
-        new_roi = existing_roi
+        # Setup sees the full frame. The mission already cropped its input.
+        new_roi = [0,0,0,0] if compute_roi else existing_roi
         roi_bg = clean_bg
         notes.append(f"ROI kept: {new_roi}")
 
-    # 4. Extract track & auto-calibrate px2cm from known 150cm circle geometry
+    # 4. Extract track & auto-calibrate px2cm from known 150cm board geometry
     tmp_cfg = copy.deepcopy(cfg)
     tmp_cfg["project"]["mode"] = eff_mode
     tmp_cfg["camera"]["roi"] = new_roi
@@ -225,16 +245,28 @@ def run_auto_calibration(
     tmp_cfg["vision_track"]["red_hsv_low2"] = r_lo2
     tmp_cfg["vision_track"]["red_hsv_high2"] = r_hi2
 
-    old_px2cm = float(cfg["camera"]["px2cm"])
-    ref_pass1 = extract_scene_reference(roi_bg, tmp_cfg)
-    new_px2cm, shape_desc = _estimate_px2cm_from_ref(ref_pass1, known_cm, old_px2cm)
-    tmp_cfg["camera"]["px2cm"] = new_px2cm
-    ref_final = extract_scene_reference(roi_bg, tmp_cfg)
-    path_len_cm = (
-        float(np.sum(np.linalg.norm(np.diff(ref_final.waypoints_px, axis=0), axis=1)) * new_px2cm)
-        if len(ref_final.waypoints_px) >= 2
-        else 0.0
-    )
+    if square:
+        try:
+            ref_final = square_track.extract_scene_reference(roi_bg, tmp_cfg)
+        except ValueError:
+            # If automatic thresholds were too restrictive, try the saved HSV.
+            ref_final = square_track.extract_scene_reference(roi_bg, cfg)
+            r_lo1, r_hi1 = vt["red_hsv_low1"], vt["red_hsv_high1"]
+            r_lo2, r_hi2 = vt["red_hsv_low2"], vt["red_hsv_high2"]
+            notes.append("Using saved red thresholds.")
+        new_px2cm, shape_desc = _square_scale(ref_final, known_cm)
+        path_len_cm = 4*known_cm
+    else:
+        old_px2cm = float(cfg["camera"]["px2cm"])
+        ref_pass1 = extract_scene_reference(roi_bg, tmp_cfg)
+        new_px2cm, shape_desc = _estimate_px2cm_from_ref(ref_pass1, known_cm, old_px2cm)
+        tmp_cfg["camera"]["px2cm"] = new_px2cm
+        ref_final = extract_scene_reference(roi_bg, tmp_cfg)
+        path_len_cm = (
+            float(np.sum(np.linalg.norm(np.diff(ref_final.waypoints_px, axis=0), axis=1)) * new_px2cm)
+            if len(ref_final.waypoints_px) >= 2
+            else 0.0
+        )
     notes.append(f"Scale: {shape_desc} -> px2cm={new_px2cm:.5f} (track={path_len_cm:.0f}cm, {len(ref_final.waypoints_px)} pts)")
 
     # 5. Auto-adapt wall lighting / shadow / static_diff thresholds
@@ -261,8 +293,11 @@ def run_auto_calibration(
         f"shadow_thresh={shadow_thresh}, dark_floor={shadow_dark_floor}, diff_thresh={static_diff_thresh}"
     )
 
-    ok = (red_mask is not None and ref_final.circle_params is not None
-          and not any("WARNING" in note for note in ref_final.notes))
+    if square:
+        ok = ref_final is not None
+    else:
+        ok = (red_mask is not None and ref_final.circle_params is not None
+              and not any("WARNING" in note for note in ref_final.notes))
     return AutoCalibResult(
         ok=ok,
         roi=new_roi,
@@ -282,7 +317,7 @@ def run_auto_calibration(
 
 
 def apply_auto_calibration_to_cfg(cfg: Dict[str, Any], res: AutoCalibResult, write_yaml: bool = True) -> None:
-    """Apply AutoCalibResult to in-memory cfg and optionally persist to config.yaml."""
+    """Apply AutoCalibResult to in-memory cfg and optionally persist to the active configuration."""
     cfg["camera"]["roi"] = list(res.roi)
     cfg["camera"]["px2cm"] = float(res.px2cm)
     cfg["vision_track"]["red_hsv_low1"] = list(res.red_hsv_low1)
@@ -314,8 +349,7 @@ def _load_source_frames(cfg: Dict[str, Any], num_cam_frames: int = 15) -> Tuple[
     flip_h = bool(cfg["camera"].get("flip_horizontal", False))
 
     if isinstance(src, str) and src.lower().startswith("synthetic"):
-        shape = src if src.lower() != "synthetic" else cfg["project"]["mode"]
-        frm = generate_synthetic_wall(shape, max_w, max_h)
+        frm = calibration_wall(cfg)
         if flip_h:
             frm = cv2.flip(frm, 1)
         return [frm], src
@@ -354,9 +388,6 @@ def _render_preview(full_bg: np.ndarray, res: AutoCalibResult, no_save: bool) ->
     if res.ref is not None and len(res.ref.waypoints_px) >= 2:
         pts = np.round(res.ref.waypoints_px).astype(np.int32).reshape(-1, 1, 2)
         cv2.polylines(roi_vis, [pts], res.ref.closed_loop, (255, 255, 0), 3)
-        s0 = tuple(np.round(res.ref.waypoints_px[0]).astype(int))
-        cv2.circle(roi_vis, s0, 7, (0, 255, 0), -1)
-        cv2.putText(roi_vis, "START", (s0[0] + 8, s0[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
     target_h = 540
     l_scale = target_h / max(1, left.shape[0])
@@ -388,7 +419,7 @@ def _render_preview(full_bg: np.ndarray, res: AutoCalibResult, no_save: bool) ->
         (225, 225, 225),
         1,
     )
-    hint = "Practice (--no-save): press any key to close" if no_save else "Press [ENTER/S/SPACE] to SAVE to config.yaml | [ESC/Q] Cancel"
+    hint = "Practice (--no-save): press any key to close" if no_save else "Press [ENTER/S/SPACE] to SAVE | [ESC/Q] Cancel"
     cv2.putText(out, hint, (12, target_h + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 235, 255), 1)
     return out
 
@@ -396,11 +427,11 @@ def _render_preview(full_bg: np.ndarray, res: AutoCalibResult, no_save: bool) ->
 def main() -> None:
     parser = argparse.ArgumentParser(description="One-Click Automatic Pre-Flight Calibration (ROI + px2cm + HSV + Lighting)")
     parser.add_argument("--config", default=None)
-    parser.add_argument("--video", default=None, help="Source: camera / synthetic_circle / photo path")
+    parser.add_argument("--video", default=None, help="Source: camera / synthetic / photo path")
     parser.add_argument("--mode", default=None, choices=["theme1"])
-    parser.add_argument("--known-cm", type=float, default=150.0, help="Known Theme 1 circle diameter in cm (default: 150)")
+    parser.add_argument("--known-cm", type=float, default=150.0, help="Known diameter or side in cm (default: 150)")
     parser.add_argument("--auto-save", action="store_true", help="Save immediately without waiting for GUI confirmation (one-click)")
-    parser.add_argument("--no-save", action="store_true", help="Dry-run preview only; do not modify config.yaml")
+    parser.add_argument("--no-save", action="store_true", help="Dry-run preview only; do not modify the active configuration")
     parser.add_argument("--headless", action="store_true", help="Disable GUI preview window")
     args = parser.parse_args()
 
@@ -412,7 +443,11 @@ def main() -> None:
 
     frames, src = _load_source_frames(cfg)
     print(f"[AutoCalib] 來源={src} | 擷取 {len(frames)} 幀進行一鍵自動校正 (known={args.known_cm:.0f}cm)...")
-    res = run_auto_calibration(frames, cfg, mode=cfg["project"]["mode"], known_cm=args.known_cm, compute_roi=True)
+    try:
+        res = run_auto_calibration(frames, cfg, mode=cfg["project"]["mode"], known_cm=args.known_cm, compute_roi=True)
+    except ValueError as exc:
+        print(f"[Calibration] {exc} No changes saved.")
+        return
     for n in res.notes:
         print(f"  - {n}")
 
@@ -421,12 +456,12 @@ def main() -> None:
             apply_auto_calibration_to_cfg(cfg, res, write_yaml=True)
             print(f"[AutoCalib] 已自動寫入全部校正參數至 {cfg['_meta']['config_path']}！")
         else:
-            print("[AutoCalib] 警告：未穩定偵測到紅色軌跡，為確保安全未覆寫 config.yaml。")
+            print("[AutoCalib] 警告：未穩定偵測到紅色軌跡，為確保安全未覆寫設定檔。")
 
     if not args.headless:
         full_bg = np.median(np.stack(frames, axis=0), axis=0).astype(np.uint8) if len(frames) > 1 else frames[0]
         vis = _render_preview(full_bg, res, no_save=(args.no_save or args.auto_save))
-        win = "One-Click Auto Calibration Preview"
+        win = "Auto Calibration | " + Path(cfg["_meta"]["config_path"]).name
         cv2.imshow(win, vis)
         while True:
             key = cv2.waitKey(30) & 0xFF
@@ -444,7 +479,7 @@ def main() -> None:
                         print("[AutoCalib] 偵測品質未達門檻，已取消儲存。")
                     break
                 if key in (27, ord("q"), ord("Q")):
-                    print("[AutoCalib] 已取消（未變更 config.yaml）。")
+                    print("[AutoCalib] 已取消（未變更設定檔）。")
                     break
         cv2.destroyAllWindows()
 

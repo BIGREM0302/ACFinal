@@ -1,4 +1,5 @@
 """Local USB preview only. Never connect to a drone or save camera images."""
+import argparse
 import time
 
 import cv2
@@ -8,7 +9,9 @@ from camera_health import FrameRate, capture_details
 
 
 def main():
-    cfg = load_config()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config")
+    cfg = load_config(parser.parse_args().config)
     enumerate_devices = getattr(cv2.videoio_registry, "enumerateDevices", None)
     cams = [d for d in enumerate_devices() if d.backend == cv2.CAP_DSHOW
             and "streamcam" in d.cam_name.lower()] if enumerate_devices else []

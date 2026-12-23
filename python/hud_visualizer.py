@@ -43,7 +43,8 @@ def render_hud(
     h, w = frame_bgr.shape[:2]
     left = frame_bgr.copy()
 
-    # 1. Draw Ideal Path (Reference Standard Input)
+    square = hasattr(board_ref, "corners_px")
+    shape = "SQUARE" if square else "CIRCLE"
     wps_int = np.round(ref.waypoints_px).astype(np.int32).reshape(-1, 1, 2)
     if geometry:
         step_out = dict(step_out)
@@ -95,7 +96,7 @@ def render_hud(
     cv2.rectangle(left, (0, banner_y), (w, banner_y+34), (20, 20, 20), -1)
     cv2.putText(
         left,
-        f"{tag} {step_out['profile']} | {handoff or 'CIRCLE'} | {PHASE_NAMES[phase]}",
+        f"{tag} {step_out['profile']} | {handoff or shape} | {PHASE_NAMES[phase]}",
         (10, banner_y+23),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.6,
@@ -106,7 +107,7 @@ def render_hud(
     # Right panel: top half Foreground Mask (scaled), bottom half Control Telemetry
     panel_w = max(440, int(w * 0.45))
     right = np.full((h, panel_w, 3), (24, 26, 30), dtype=np.uint8)
-    mask_h = int(h * 0.48)
+    mask_h = max(70, min(int(h * .48), h-330))
     mask_bgr = cv2.cvtColor(det.mask, cv2.COLOR_GRAY2BGR)
     if len(trail_px) >= 2:
         pts = np.round(np.array(trail_px)).astype(np.int32).reshape(-1, 1, 2)
@@ -183,6 +184,7 @@ def render_hud(
         lines[2] = ("TAKEOFF UNCONFIRMED - [L] Land", (40,90,255))
         lines[4] = ("No tracking RC. Do not retry SPACE.", (40,90,255))
     elif phase == MissionPhase.WAIT_START and step_out.get("trial"):
+        start_x = step_out.get("launch_floor_px", ref.waypoints_px[index])[0]
         mark = step_out.get("placement_reference")
         if mark:
             cv2.circle(left, (round(mark[0]),round(mark[1])), 10, (255,225,0), 2)
@@ -191,14 +193,14 @@ def render_hud(
         elif step_out.get("floor_hint"):
             x, y, clipped = step_out["floor_hint"]
             label = ("Floor cropped - check framing" if clipped else
-                     f"Floor x/y: {x:.0f}/{y:.0f} px   Start x: {ref.waypoints_px[0,0]:.0f}")
+                     f"Floor x/y: {x:.0f}/{y:.0f} px   Start x: {start_x:.0f}")
             cv2.drawMarker(left, (round(x),round(y)), (0,220,255), cv2.MARKER_CROSS, 10, 1)
             if mark and not clipped:
-                label = (f"Start dx {x-ref.waypoints_px[0,0]:+.0f}px   "
+                label = (f"Start dx {x-start_x:+.0f}px   "
                          f"vs first {x-mark[0]:+.0f}/{y-mark[1]:+.0f} px")
         elif det.centroid_px and not det.coasting:
             x, y = det.centroid_px
-            label = f"ROI x/y: {x:.0f}/{y:.0f} px   Start x: {ref.waypoints_px[0,0]:.0f}"
+            label = f"ROI x/y: {x:.0f}/{y:.0f} px   Start x: {start_x:.0f}"
         else:
             label = "No measured centre"
         lines[2] = (label, (0, 220, 255))
@@ -213,18 +215,24 @@ def render_hud(
         lines[4] = (f"Width gap ~{gap:.1f} cm   Cyan board / Gold aim", (0,210,255))
         lines[3] = (f"Est zone {step_out.get('zone_label','--')} | {depth_disp}",(235,235,235))
         if phase == MissionPhase.WAIT_START and not step_out.get("takeoff_pending"):
-            for p in geometry.pixels(geometry.path(4)):
+            markers = geometry.vertices if square else geometry.path(4)
+            for p in geometry.pixels(markers):
                 cv2.drawMarker(left, tuple(np.rint(p).astype(int)), (0,210,255),
                                cv2.MARKER_CROSS, 15, 2)
             if "inspect_cm" in step_out:
                 p = step_out["inspect_cm"]
-                lines[0] = (f"Cursor X {p[0]:+.1f}  H {-p[1]:.1f}  err {geometry.radial(p):+.1f} cm",
+                deviation = geometry.error(p) if square else geometry.radial(p)
+                lines[0] = (f"Cursor X {p[0]:+.1f}  H {-p[1]:.1f}  err {deviation:+.1f} cm",
                             (0,225,255))
             if "launch_floor_px" in step_out:
                 floor = tuple(np.rint(step_out["launch_floor_px"]).astype(int))
                 cv2.drawMarker(left, floor, (255,70,235), cv2.MARKER_TILTED_CROSS, 26, 2)
                 lines[4] = (f"Pink X: body X {step_out['launch_x_cm']:+.0f} cm, gap {geometry.gap_cm:.0f} cm",
                             (255,110,235))
+        elif square and phase == MissionPhase.TRACKING:
+            pct = 100*step_out.get("lap_cm",0)/step_out.get("perimeter_cm",600)
+            lines[4] = (f"Lap {pct:.0f}%  Turns {step_out.get('corners_passed',0)}/4  Gap ~{gap:.1f} cm",
+                        (180,240,180))
     if observation:
         lines[4] = ("OBS: " + observation, (60,150,255))
     for i, (txt, col) in enumerate(lines):
@@ -254,7 +262,7 @@ def render_hud(
         (f"      EARLY | {step_out.get('handoff_result') or 'waiting for reply'} | [L] Land"
          if handoff == "EARLY" else
          ("      " + ((step_out.get("span_issue") if phase != MissionPhase.WAIT_START else "")
-                       or "Fixed circle profile"))),
+                       or "Fixed field profile"))),
         (12, ky + 30),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.41,

@@ -1,4 +1,4 @@
-"""Main unified runner for NTUEE Automatic Control Final Project (Theme 1 & Theme 2)."""
+"""Shared R423 camera, control, telemetry and landing loop."""
 
 import argparse
 import csv
@@ -18,10 +18,13 @@ from scipy.io import savemat
 from auto_calibrate import apply_auto_calibration_to_cfg, run_auto_calibration
 from camera_health import FrameRate, capture_details
 from circle_geometry import CircleGeometry
-from config_loader import load_config, open_camera_capture
+from config_loader import FINAL_DIR, load_config, open_camera_capture
 from field_monitor import DescentMonitor
 from early_lap import EarlyLap
-from field_profile import (PROFILES, apply_trial, draw_field_drone, field_span,
+from square_geometry import SquareGeometry
+from square_mission import MissionManager as SquareMission
+import square_track
+from field_profile import (CONFIGS, ROLES, PROFILES, apply_trial, apply_square_trial, draw_field_drone, field_span,
                            floor_hint, placement_reference)
 from hud_visualizer import render_hud
 from mission_manager import MissionManager, MissionPhase, PHASE_NAMES
@@ -116,7 +119,8 @@ def _apply_roi(frame: np.ndarray, roi: List[int]) -> np.ndarray:
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="R423 circle")
+    parser = argparse.ArgumentParser(description="R423 circle and square")
+    parser.add_argument("--shape", choices=ROLES, default="circle")
     parser.add_argument("run", choices=("SIM", "LIVE"))
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("--session-id", default="manual")
@@ -125,38 +129,47 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.headless and args.run != "SIM":
         parser.error("LIVE requires the interactive camera HUD")
-    if args.slow_start and args.run != "SIM":
-        parser.error("--slow-start requires SIM")
+    if args.slow_start and (args.run != "SIM" or args.shape != "circle"):
+        parser.error("--slow-start requires a circle SIM")
     return args
 
 
 def main() -> None:
     args = parse_args()
-    cfg = load_config()
-    trial = PROFILES[args.profile]
+    square = args.shape == "square"
+    cfg = load_config(FINAL_DIR / CONFIGS[args.shape])
+    trial = ROLES[args.shape][args.profile]
+    cfg["project"].update(shape=args.shape, role=args.profile)
+    extract = square_track.extract_scene_reference if square else extract_scene_reference
     dry_run = args.run == "SIM"
     cfg["project"].update(mode="theme1", dry_run=dry_run, session_id=args.session_id,
                           video_source="synthetic" if args.headless else "camera")
-    apply_trial(cfg, trial)
-    g = cfg["circle_geometry"]
-    diameter = g["diameter_cm"]
-    launch = cfg["project"]["launch"]
     early = EarlyLap(trial)
-    print(f"[Launch] X={launch['x_cm']:+g} cm, body gap={g['body_board_cm']:g} cm")
-    print("[Right entry]",cfg["controller"]["right_entry"])
-    if dry_run:
-        cfg["project"]["sim_start"] = "slow" if args.slow_start else "normal"
-        print("[SIM] R field response:",cfg["project"]["sim_start"])
-    vt_cfg = cfg["vision_track"]
-    rc_cfg = cfg["drone"]["rc_limits"]
-    print(f"[{args.run}] {args.profile} ({trial}) | full circle | automatic calibration")
-    print(
-        f"[Speed] Active config: ff_x={vt_cfg.get('tangent_feedforward_x_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
-        f"ff_z={vt_cfg.get('tangent_feedforward_z_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
-        f"max_x={rc_cfg['max_x']}, max_z={rc_cfg['max_z']}"
-    )
+    if square:
+        apply_square_trial(cfg, trial)
+        known_cm = cfg["square_geometry"]["side_cm"]
+        tune = cfg["controller"]["square"]
+        print(f"[{args.run}] Square {args.profile} ({trial}) | X/Z limits {tune['speed_cm_s']} cm/s")
+    else:
+        apply_trial(cfg, trial)
+        g = cfg["circle_geometry"]
+        known_cm = g["diameter_cm"]
+        launch = cfg["project"]["launch"]
+        print(f"[Launch] X={launch['x_cm']:+g} cm, body gap={g['body_board_cm']:g} cm")
+        print("[Right entry]",cfg["controller"]["right_entry"])
+        if dry_run:
+            cfg["project"]["sim_start"] = "slow" if args.slow_start else "normal"
+            print("[SIM] R field response:",cfg["project"]["sim_start"])
+        vt_cfg = cfg["vision_track"]
+        rc_cfg = cfg["drone"]["rc_limits"]
+        print(f"[{args.run}] {args.profile} ({trial}) | full circle | automatic calibration")
+        print(
+            f"[Speed] Active config: ff_x={vt_cfg.get('tangent_feedforward_x_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
+            f"ff_z={vt_cfg.get('tangent_feedforward_z_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
+            f"max_x={rc_cfg['max_x']}, max_z={rc_cfg['max_z']}"
+        )
 
-    mode = normalize_mode(cfg["project"]["mode"])
+    mode = (square_track.normalize_mode if square else normalize_mode)(cfg["project"]["mode"])
     px2cm = float(cfg["camera"]["px2cm"])
     roi = list(cfg["camera"].get("roi", [0, 0, 0, 0]))
     flip_h = bool(cfg["camera"].get("flip_horizontal", False))
@@ -165,7 +178,7 @@ def main() -> None:
     out_dir = Path(cfg["_meta"]["output_dir"])
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    run_name = f"{timestamp}_{args.profile}_{trial.lower()}{'_sim' if dry_run else '_live'}"
+    run_name = f"{timestamp}_{args.shape}_{args.profile}_{trial.lower()}_{args.run.lower()}"
     run_dir = out_dir / run_name
 
     # 1. Initialize video source
@@ -186,9 +199,10 @@ def main() -> None:
             if not dry_run:
                 raise RuntimeError("LIVE requires a camera")
     if not is_live_cam:
-        print("[SIM] Using a synthetic circle. No camera or drone.")
+        print(f"[SIM] Using a synthetic {args.shape}. No camera or drone.")
         cfg["project"]["video_source"] = "synthetic"
-        synthetic_base_frame = generate_synthetic_wall(mode, 640, 600, field=True)
+        synthetic_base_frame = (square_track.generate_synthetic_wall(mode, 640, 640, flight=True)
+                                if square else generate_synthetic_wall(mode, 640, 600, field=True))
 
     def read_base_frame() -> Tuple[bool, Optional[np.ndarray]]:
         if threaded_cam is None:
@@ -203,7 +217,7 @@ def main() -> None:
     # 2. Learn clean background and extract standard input path
     tracker = DroneVisionTracker(cfg)
     bg_frames = int(cfg["vision_drone"].get("bg_learn_frames", 25))
-    print(f"[Init] 正在學習乾淨背景 ({bg_frames} 幀)... 請確保無人機尚未進入畫面或靜置不動")
+    print(f"[Init] 正在學習乾淨背景 ({bg_frames} 幀)... 請讓人和無人機都離開畫面，等 WAIT_START 再擺機。")
     clean_bg = None
     learned_frames: List[np.ndarray] = []
     for _ in range(bg_frames):
@@ -220,26 +234,38 @@ def main() -> None:
     if clean_bg is None:
         raise RuntimeError("無法讀取畫面來學習背景。")
 
-    print(f"[AutoCalib] 執行起飛前自動校正 (known={diameter:g}cm)...")
-    cal_res = run_auto_calibration(
-        learned_frames if learned_frames else [clean_bg],
-        cfg,
-        mode=mode,
-        known_cm=diameter,
-        compute_roi=False,
-    )
+    print(f"[AutoCalib] 執行起飛前自動校正 (known={known_cm:g}cm)...")
+    try:
+        cal_res = run_auto_calibration(learned_frames or [clean_bg], cfg, mode=mode,
+                                       known_cm=known_cm, compute_roi=False)
+    except ValueError as exc:
+        if threaded_cam is not None:
+            threaded_cam.release()
+        print(f"[Calibration] {exc} Check framing or use setup 2/3/5 and retry.")
+        return
     for note in cal_res.notes:
         print(f"[AutoCalib] {note}")
     if cal_res.ok:
         apply_auto_calibration_to_cfg(cfg, cal_res, write_yaml=(not dry_run))
         px2cm = float(cfg["camera"]["px2cm"])
         tracker = calibrated_tracker(cfg, learned_frames or [clean_bg], clean_bg, field=True)
-        ref = cal_res.ref if cal_res.ref is not None else extract_scene_reference(clean_bg, cfg)
+        ref = cal_res.ref if cal_res.ref is not None else extract(clean_bg, cfg)
     else:
-        ref = extract_scene_reference(clean_bg, cfg)
+        ref = extract(clean_bg, cfg)
     for note in ref.notes:
         print(f"[Track] {note}")
+
     def setup_plane(scene, background):
+        if square:
+            geo = SquareGeometry(cfg, scene)
+            control = geo.control_scene(scene)
+            meta = geo.metadata(control, background.shape)
+            cfg["project"]["projection_fit"] = meta
+            print(f"[Geometry] Right X={geo.start_x:+.0f} cm | board gap {geo.gap_cm:.0f} cm | "
+                  f"margins: path {meta['path_margin_px']:.0f}px, floor {meta['floor_margin_px']:.0f}px")
+            if meta["path_margin_px"] < 38 or meta["floor_margin_px"] < 15:
+                print("[Geometry] Check framing before takeoff. Widen ROI or re-centre camera.")
+            return geo, control, 1.
         if (scene.circle_params is None or any("WARNING" in note for note in scene.notes)):
             raise ValueError("Field profile requires a detected circle. No fallback path allowed.")
         geo = CircleGeometry.calibrate(cfg, scene, background)
@@ -269,7 +295,7 @@ def main() -> None:
 
     run_dir.mkdir(parents=True, exist_ok=True)
     show_placement = not dry_run
-    marker = (placement_reference(out_dir,args.session_id,cfg["camera"])
+    marker = (placement_reference(out_dir,args.session_id,cfg["camera"],shape=args.shape)
               if show_placement else None)
     bg_path = run_dir / "bg.jpg"
 
@@ -288,13 +314,12 @@ def main() -> None:
         with cfg_out_path.open("w", encoding="utf-8") as f:
             yaml.safe_dump(cfg_clean, f, allow_unicode=True, sort_keys=False)
 
-    save_run_config()
-
     state0 = driver.get_state()
     if not dry_run:
         print(f"[Drone] 連線成功！電量={state0.get('bat', '--')}% (dry_run={dry_run})")
     if not dry_run and int(state0.get("bat", 100)) < int(cfg["drone"].get("min_battery_pct", 20)):
         driver.close()
+        save_run_config()
         driver.save_command_log(run_dir/"commands.csv", time.perf_counter())
         (run_dir / "outcome.txt").write_text(
             f"reason=preflight_low_battery\nbat={state0.get('bat')}\n",encoding="utf8")
@@ -303,15 +328,19 @@ def main() -> None:
     def reset_control():
         if isinstance(driver, SimulatedTelloDriver):
             driver.configure_projection(geometry)
+            if square:
+                cfg["project"]["sim_plant"] = driver.plant.label
             print(f"[SIM] camera to flight plane = {driver.depth_ref_cm:.1f} cm"
                   f", initial span ~{driver.projected_span_px():.1f} px")
+        if square:
+            return SquareMission(cfg, control_ref, 1.), DescentMonitor(-geometry.bottom, 1.)
         return (MissionManager(cfg, control_ref, control_scale),
                 DescentMonitor(float(control_ref.waypoints_px[:,1].max()), control_scale))
 
     mission, descent = reset_control()
+    save_run_config()
 
-
-    win_name = "NTUEE Final Control HUD"
+    win_name = f"{args.shape.title()} {trial} | NTUEE Final Control HUD"
     cursor = []
     if not args.headless:
         cv2.namedWindow(win_name, cv2.WINDOW_AUTOSIZE)
@@ -444,7 +473,7 @@ def main() -> None:
                 break
 
             if dry_run and (driver.is_flying or driver.takeoff_pending):
-                sim_x_cm, sim_y_cm = driver.step_physics()
+                sim_x_cm, sim_y_cm = driver.step_physics(leg=mission.square.leg if square else 0)
                 # Only the renderer sees the plant's true depth.
                 proj_x, proj_y = geometry.pixels([sim_x_cm, sim_y_cm], driver.depth_cm)
                 draw_field_drone(frame, proj_x, proj_y, driver.projected_span_px())
@@ -484,26 +513,34 @@ def main() -> None:
                 issue = "width_lost"
             elif mission.depth_ref_w_px and not .80*mission.depth_ref_w_px <= span <= 1.20*mission.depth_ref_w_px:
                 issue = "width_out_of_range"
-            position = det.centroid_px
+            depth_fresh = (raw_wh is not None and age_ms < 150) if square else not issue
             depth_updated = geometry.update_depth(
                 dt, mission.depth_w_ema, mission.depth_ref_w_px,
-                mission.depth_valid and not issue and not duplicate)
-            if position is not None:
-                position = tuple(geometry.position(position))
-            offset = ((position-control_ref.waypoints_px[0])*control_scale
-                      if not issue and position is not None and not duplicate else None)
-            if mission.phase == MissionPhase.WAIT_START and mission.nearest_entry:
+                mission.depth_valid and depth_fresh and not duplicate)
+            position = tuple(geometry.position(det.centroid_px)) if det.centroid_px is not None else None
+            if mission.phase == MissionPhase.WAIT_START and (square or mission.nearest_entry):
                 mission.observe_ascent(span,driver.get_state().get("tof",0),
                                        not duplicate,getattr(driver,"takeoff_pending",False))
                 if driver.takeoff_pending and not duplicate:
+                    offset = None
+                    if not issue and position is not None:
+                        offset = (geometry.handoff_offset(position) if square else
+                                  (position-control_ref.waypoints_px[0])*control_scale)
                     if driver.try_early_lap(captured,offset,span,mission.ascent_ref):
                         mission.start_mission()
                         print(f"[{trial}] EARLY handoff: {early.reason}")
-            step_out = mission.step(dt, position,
-                                    span_px=span, repeated=duplicate and span is not None,
-                                    span_issue=issue)
-            if dry_run and mission.phase == MissionPhase.TRACKING:
-                driver.right_sim.start_tracking(driver._flight_elapsed_s)
+            if square:
+                width_confirmed = bool(raw_wh and observed_span and
+                                       .80*observed_span <= raw_wh[0] <= 1.20*observed_span and
+                                       1.4 <= raw_wh[0]/max(1,raw_wh[1]) <= 5.5)
+                step_out = mission.step(dt, position, span_px=span, repeated=duplicate,
+                                        span_issue=issue, width_confirmed=width_confirmed)
+            else:
+                step_out = mission.step(dt, position,
+                                        span_px=span, repeated=duplicate and span is not None,
+                                        span_issue=issue)
+                if dry_run and mission.phase == MissionPhase.TRACKING:
+                    driver.right_sim.start_tracking(driver._flight_elapsed_s)
             step_out["profile"] = args.profile
             step_out["takeoff_pending"] = getattr(driver, "takeoff_pending", False)
             if early.claimed_at is not None:
@@ -527,8 +564,9 @@ def main() -> None:
             hint = None
             image_ref = geometry.image_scene(control_ref)
             if mission.phase == MissionPhase.WAIT_START and not attempted:
-                step_out["launch_floor_px"] = geometry.pixels([launch["x_cm"],-2.5],geometry.nominal)
-                step_out["launch_x_cm"] = launch["x_cm"]
+                x_cm = geometry.start_x if square else launch["x_cm"]
+                step_out["launch_floor_px"] = geometry.pixels([x_cm, -2.5], geometry.nominal)
+                step_out["launch_x_cm"] = x_cm
             if (not dry_run and mission.phase == MissionPhase.WAIT_START
                     and not step_out["takeoff_pending"] and not attempted):
                 hint = floor_hint(frame, step_out.get("launch_floor_px",image_ref.waypoints_px[0])[0],
@@ -548,8 +586,8 @@ def main() -> None:
                                               position if raw_wh and age_ms < 150 else None, rc[2])
             step_out["descent_event"] = descent_event
             if position is not None and not det.coasting and age_ms < 150:
-                error = abs(float(geometry.radial(position)))
-                limits = cfg["circle_zones"]
+                error = abs(float(geometry.error(position) if square else geometry.radial(position)))
+                limits = cfg[args.shape + "_zones"]
                 zone = ("I" if error <= limits["inner_inclusive_cm"] else
                         "III" if error >= limits["far_inclusive_cm"] else "II")
                 step_out["zone_label"] = f"{zone}  {error:.1f}cm"
@@ -603,7 +641,11 @@ def main() -> None:
                              step_out.get("fresh_hz"), *(raw_wh or ("","")),
                              int(step_out.get("line_in_mask", False)),
                              driver.x_cm if dry_run and attempted else None,
-                             -driver.y_cm if dry_run and attempted else None))
+                             -driver.y_cm if dry_run and attempted else None,
+                             *((geometry.board_cm-driver.depth_cm if dry_run and attempted else None,
+                                geometry.board_cm-geometry.distance,
+                                *(position if position is not None else ("","")),
+                                mission.width_mode, int(width_confirmed), int(mission.pose_fresh)) if square else ())))
 
             # Log data while active
             if mission.phase != MissionPhase.WAIT_START:
@@ -612,28 +654,60 @@ def main() -> None:
                 tx, ty = step_out["target_px"] or (math.nan, math.nan)
                 nx, ny = step_out["nearest_px"] or (math.nan, math.nan)
                 cx, cy = position if position is not None else (math.nan, math.nan)
-                ray = geometry.ray([dx, dy])
-                projection_fields = dict(
-                    board_x_cm=cx, height_est_cm=-cy,
-                    ray_x_cm=ray[0], ray_height_cm=-ray[1],
-                    camera_body_est_cm=geometry.distance,
-                    body_board_est_cm=geometry.board_cm - geometry.distance,
-                    depth_est_updated=int(depth_updated),
-                    fixed_err_cm=geometry.radial(geometry.position([dx,dy],geometry.nominal)),
-                    signed_err_cm=geometry.radial([cx,cy]),
-                    sim_x_cm=driver.x_cm if dry_run else math.nan,
-                    sim_height_cm=-driver.y_cm if dry_run else math.nan,
-                    sim_signed_err_cm=geometry.radial([driver.x_cm,driver.y_cm]) if dry_run else math.nan)
-                records.append(
-                    {
-                        "time_s": elapsed,
-                        "video_s": video_s,
-                        "early_handoff": int(handoff=="EARLY"),
+                if square:
+                    projection_fields = dict(
+                        body_board_est_cm=geometry.board_cm-geometry.distance,
+                        sim_x_cm=driver.x_cm if dry_run else math.nan,
+                        sim_height_cm=-driver.y_cm if dry_run else math.nan,
+                        width_confirmed=int(width_confirmed),
+                        width_recovery=int(mission.width_mode=="recover"),
+                        pose_fresh=int(mission.pose_fresh),
+                        pose_only=int(mission.pose_fresh and not mission.depth_valid),
+                        apex_handoff=int(early.apex_used),
+                        bottom_advance_ratio=mission.bottom_advance,
+                        **mission.square.metrics)
+                else:
+                    ray = geometry.ray([dx, dy])
+                    projection_fields = dict(
+                        board_x_cm=cx, height_est_cm=-cy,
+                        ray_x_cm=ray[0], ray_height_cm=-ray[1],
+                        camera_body_est_cm=geometry.distance,
+                        body_board_est_cm=geometry.board_cm - geometry.distance,
+                        depth_est_updated=int(depth_updated),
+                        fixed_err_cm=geometry.radial(geometry.position([dx,dy],geometry.nominal)),
+                        signed_err_cm=geometry.radial([cx,cy]),
+                        sim_x_cm=driver.x_cm if dry_run else math.nan,
+                        sim_height_cm=-driver.y_cm if dry_run else math.nan,
+                        sim_signed_err_cm=geometry.radial([driver.x_cm,driver.y_cm]) if dry_run else math.nan)
+                    projection_fields.update({
                         "right_up_reduction_rc": step_out.get("right_up_reduction_rc",0.),
                         **{key: step_out[key] if step_out.get(key) is not None else math.nan
                            for key in ("right_initial_up_cm_s",
                                        "right_initial_reduction","left_offset_x_rc","left_offset_z_rc",
                                        "right_roll_trim_rc")},
+                        "progress_steps": mission.progress_steps,
+                        "lap_deg": mission.lap_deg if mission.trial_circle else math.nan,
+                        "down_rate_cm_s": step_out["down_rate_cm_s"] if step_out.get("down_rate_cm_s") is not None else math.nan,
+                        "descent_correction_rc": step_out.get("descent_correction_rc",0.),
+                        "finish_scale": step_out.get("finish_scale",1.),
+                        "finish_z_scale": step_out.get("finish_z_scale",1.),
+                        "finish_lead_delta_rc": step_out.get("finish_lead_delta_rc",0.),
+                        "lead_x_rc": step_out.get("lead_x_rc",0.),
+                        "arc_trim_rc": step_out.get("arc_trim_rc",0.),
+                        "roll_before_preview_rc": step_out.get("roll_before_preview_rc",0.),
+                        "descent_blend": step_out.get("descent_blend",0.),
+                        "path_x_rc": step_out.get("path_x_rc",0.),
+                        "path_z_rc": step_out.get("path_z_rc",0.),
+                        "crest_vx_cm_s": step_out["crest_vx_cm_s"] if step_out.get("crest_vx_cm_s") is not None else np.nan,
+                        "crest_assist_rc": step_out.get("crest_assist_rc",0.),
+                        "error_speed_scale": step_out.get("error_speed_scale",1.),
+                        "lead_z_rc": step_out.get("lead_z_rc",0.),
+                    })
+                records.append(
+                    {
+                        "time_s": elapsed,
+                        "video_s": video_s,
+                        "early_handoff": int(handoff=="EARLY"),
                         "takeoff_pending": int(step_out["takeoff_pending"]),
                         "raw_frame": raw_index,
                         "hud_frame": hud_index,
@@ -659,23 +733,6 @@ def main() -> None:
                         "pitch_saturation_s": mission.saturation_s,
                         "scale_guard_score": mission.drift_s,
                         "entry_idx": mission.entry_idx,
-                        "progress_steps": mission.progress_steps,
-                        "lap_deg": mission.lap_deg if mission.trial_circle else math.nan,
-                        "down_rate_cm_s": step_out["down_rate_cm_s"] if step_out.get("down_rate_cm_s") is not None else math.nan,
-                        "descent_correction_rc": step_out.get("descent_correction_rc",0.),
-                        "finish_scale": step_out.get("finish_scale",1.),
-                        "finish_z_scale": step_out.get("finish_z_scale",1.),
-                        "finish_lead_delta_rc": step_out.get("finish_lead_delta_rc",0.),
-                        "lead_x_rc": step_out.get("lead_x_rc",0.),
-                        "arc_trim_rc": step_out.get("arc_trim_rc",0.),
-                        "roll_before_preview_rc": step_out.get("roll_before_preview_rc",0.),
-                        "descent_blend": step_out.get("descent_blend",0.),
-                        "path_x_rc": step_out.get("path_x_rc",0.),
-                        "path_z_rc": step_out.get("path_z_rc",0.),
-                        "crest_vx_cm_s": step_out["crest_vx_cm_s"] if step_out.get("crest_vx_cm_s") is not None else np.nan,
-                        "crest_assist_rc": step_out.get("crest_assist_rc",0.),
-                        "error_speed_scale": step_out.get("error_speed_scale",1.),
-                        "lead_z_rc": step_out.get("lead_z_rc",0.),
                         "rc_packets_sent": drone_state.get("rc_packets_sent", math.nan),
                         "rc_gap_ms": drone_state.get("rc_gap_ms", math.nan),
                         "depth_ratio": (mission.depth_w_ema / mission.depth_ref_w_px - 1
@@ -741,7 +798,7 @@ def main() -> None:
                 if mission.phase == MissionPhase.WAIT_START:
                     if not attempted and not getattr(driver, "takeoff_pending", False):
                         if show_placement:
-                            marker = placement_reference(out_dir,args.session_id,cfg["camera"],hint)
+                            marker = placement_reference(out_dir,args.session_id,cfg["camera"],hint,shape=args.shape)
                             cfg["project"]["placement_reference_px"] = list(marker) if marker else None
                         save_run_config()
                         up_cm = int(cfg["drone"].get("initial_up_cm", 0))
@@ -750,7 +807,7 @@ def main() -> None:
                         if driver.is_flying:
                             mission.start_mission()
             elif key in (ord("c"), ord("C")) and mission.phase == MissionPhase.WAIT_START and not attempted and not getattr(driver, "takeoff_pending", False):
-                print(f"[AutoCalib] 執行一鍵現場自動校正 (known={diameter:g}cm)...")
+                print(f"[AutoCalib] 執行一鍵現場自動校正 (known={known_cm:g}cm)...")
                 cal_frames = [frame.copy()]
                 if is_live_cam:
                     for _ in range(8):
@@ -758,7 +815,11 @@ def main() -> None:
                         if ok_c and frm_c is not None:
                             cal_frames.append(frm_c.copy())
                         time.sleep(0.02)
-                cal_res = run_auto_calibration(cal_frames, cfg, mode=mode, known_cm=diameter, compute_roi=False)
+                try:
+                    cal_res = run_auto_calibration(cal_frames, cfg, mode=mode, known_cm=known_cm, compute_roi=False)
+                except ValueError as exc:
+                    print(f"[Calibration] {exc} Previous calibration unchanged.")
+                    continue
                 for note in cal_res.notes:
                     print(f"[AutoCalib] {note}")
                 if cal_res.ok:
@@ -766,7 +827,7 @@ def main() -> None:
                     px2cm = float(cfg["camera"]["px2cm"])
                     clean_bg = cal_frames[-1].copy()
                     tracker = calibrated_tracker(cfg, cal_frames, clean_bg, field=True)
-                    ref = cal_res.ref if cal_res.ref is not None else extract_scene_reference(frame, cfg)
+                    ref = cal_res.ref if cal_res.ref is not None else extract(frame, cfg)
                     geometry, control_ref, control_scale = setup_plane(ref, clean_bg)
                     save_background()
                     mission, descent = reset_control()
@@ -775,8 +836,12 @@ def main() -> None:
                 else:
                     print("[AutoCalib] 警告：未偵測到完整紅線，維持原設定。")
             elif key in (ord("b"), ord("B")) and mission.phase == MissionPhase.WAIT_START and not attempted and not getattr(driver,"takeoff_pending",False):
+                try:
+                    ref = extract(frame, cfg)
+                except ValueError as exc:
+                    print(f"[Calibration] {exc} Previous background unchanged.")
+                    continue
                 tracker = calibrated_tracker(cfg, [frame], frame, field=True)
-                ref = extract_scene_reference(frame, cfg)
                 clean_bg = frame.copy()
                 geometry, control_ref, control_scale = setup_plane(ref, clean_bg)
                 save_background()
@@ -848,7 +913,9 @@ def main() -> None:
                              "diagnostic","descent_event","takeoff_attempted","takeoff_result",
                              "rc_packets_sent","rc_gap_ms","yaw_deg","roll_deg","pitch_deg","handoff",
                              "fresh_hz","mask_w_px","mask_h_px","line_in_mask",
-                             "sim_launch_x_cm","sim_launch_h_cm"))
+                             *(("sim_x_cm", "sim_height_cm", "sim_gap_cm", "body_board_est_cm",
+                                "right_cm", "negative_height_cm", "width_mode", "width_confirmed", "pose_fresh")
+                               if square else ("sim_launch_x_cm", "sim_launch_h_cm"))))
             writer.writerows(timeline)
     save_run_config()
     print(f"[Log] 已儲存當次設定：{run_dir / 'config.yaml'}")
@@ -865,6 +932,8 @@ def main() -> None:
             mat_path = run_dir / "data.mat"
             mat_dict = {
                 "mode": mode,
+                "shape": args.shape,
+                "trial": trial,
                 "dry_run": int(dry_run),
                 "px2cm": px2cm,
                 "waypoints_px": ref.waypoints_px,
@@ -880,6 +949,8 @@ def main() -> None:
                 "kd_z": float(cfg["controller"]["track_pid"]["z"]["kd"]),
                 "tf_z": float(cfg["controller"]["track_pid"]["z"]["tf"]),
             }
+            if square:
+                mat_dict.update(corners_px=ref.corners_px, corners_cm=control_ref.corners_px)
             mat_dict.update(board_to_roi=geometry.matrix,
                             nominal_aim_px=geometry.pixels(control_ref.waypoints_px,geometry.nominal))
             for k in records[0].keys():
@@ -892,7 +963,10 @@ def main() -> None:
 
     # No video decoding or summaries in the control loop.
     try:
-        from flight_report import report_run
+        if square:
+            from square_report import report_run
+        else:
+            from flight_report import report_run
         report_run(run_dir, cfg)
     except (OSError, ValueError, KeyError, IndexError, cv2.error) as exc:
         print("[Report] Raw log saved, summary unavailable:", exc)

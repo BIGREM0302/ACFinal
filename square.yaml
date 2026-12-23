@@ -1,0 +1,167 @@
+# R423 square | Board-normal control and offline zone estimates
+# Profile-specific overrides live in python/field_profile.py.
+
+project:
+  mode: theme1
+  dry_run: true
+  video_source: camera
+  output_dir: logs
+  field_profile: field-hold
+  field_diagnostics_only: true
+
+drone:
+  ip: 192.168.10.1
+  cmd_port: 8889
+  state_port: 8890
+  control_rate_hz: 30.0
+  cmd_timeout_s: 0.5
+  min_battery_pct: 20
+  takeoff_hover_s: 0.1
+  initial_up_cm: 0
+  auto_takeoff_on_start: false
+  axis_mapping:
+    x_channel: roll
+    x_sign: 1
+    y_sign: 1
+    z_channel: throttle
+    z_sign: -1
+    hold_pitch: 0
+    hold_yaw: 0
+  rc_limits:
+    max_x: 35
+    max_z: 50
+    deadband_rc: 0
+    min_effective_rc: 0
+
+camera:
+  index: 1
+  backend: dshow
+  width: 1280
+  height: 720
+  fps: 30
+  flip_horizontal: false
+  px2cm: 0.44489
+  roi: [388, 74, 569, 646]
+
+# Measured perpendicular to the board, in cm. Height is above the floor.
+square_geometry:
+  camera_board_cm: 430.0
+  camera_height_cm: 110.0
+  camera_right_cm: 0.0
+  body_board_cm: 65.0
+  side_cm: 150.0
+  bottom_cm: 60.0
+  side_growth_ratio: 0.035
+  sim_span_cm: 17.25
+
+# Experimental thresholds only. Never drive a flight decision.
+square_zones:
+  inner_inclusive_cm: 2.5
+  far_inclusive_cm: 5.0
+
+vision_drone:
+  method: bg_diff
+  bg_learn_frames: 25
+  blur_sigma: 1.5
+  shadow_thresh: 105
+  shadow_ratio_max: 0.7
+  shadow_dark_floor: 64
+  suppress_brighter_hole: true
+  gmm_history: 400
+  gmm_var_threshold: 22.0
+  gmm_learning_rate: 0.002
+  static_diff_thresh: 16
+  pre_min_area_px: 15
+  morph_close_radius: 4
+  min_area_px: 60
+  init_min_area_px: 110
+  max_area_px: 15000
+  kalman:
+    q_pos: 10.0
+    q_vel: 80.0
+    r_pos: 6.0
+  adaptive_ema:
+    alpha_min: 0.3
+    alpha_max: 0.92
+    vel_scale_px: 12.0
+    alpha_size: 0.2
+  max_jump_px: 160.0
+  max_coast_frames: 8
+  marker_assist:
+    enabled: false
+    hsv_low: [20, 110, 120]
+    hsv_high: [38, 255, 255]
+    weight_boost: true
+  red_band_assist: true
+  ignore_initial_seam: true
+
+vision_track:
+  red_hsv_low1: [0, 125, 88]
+  red_hsv_high1: [8, 255, 255]
+  red_hsv_low2: [172, 125, 88]
+  red_hsv_high2: [179, 255, 255]
+  track_min_area_px: 1500
+  waypoint_spacing_cm: 2.5
+  finish_tolerance_cm: 15.0
+
+controller:
+  track_pid:
+    x:
+      kp: 0.72
+      ki: 0.008
+      kd: 0.6
+      tf: 0.18
+      integral_limit: 120.0
+      error_deadband_cm: 0.0
+    z:
+      kp: 1.65
+      ki: 0.02
+      kd: 0.27
+      tf: 0.15
+      integral_limit: 120.0
+      error_deadband_cm: 0.0
+  x_damping_filter:
+    enabled: false
+    wz: 1.0
+    zz: 0.45
+    wd: 1.5
+    zd: 0.9
+  depth_hold:
+    enabled: true
+    live_enabled: true
+    ref_width_px: 0.0
+    kp: 285.0
+    deadband_ratio: 0.009
+    max_rc: 14
+    width_ema_alpha: 0.24
+    estimator: red_difference
+    ki: 22.0
+    integral_cap: 3.0
+    slew_rc_s: 22.0
+    contrast: 24
+    retry_half_width: 52
+    bias_decay_s: 3.0
+    control_alpha: 0.32
+  landing_align:
+    kp_scale: 0.85
+    tolerance_cm: 12.0
+    hold_time_s: 0.2
+    max_align_time_s: 2.5
+  # S16/S18 delayed-axis model and turn settings are applied by field_profile.py.
+  square:
+    speed_cm_s: [65.0, 40.0]
+    corner_gap_s: 0.0
+
+lab1_lab3_reference:
+  Gy_den: [1.0, 2.4, 4.0]
+  sim_rc_to_vel_cm_s: 1.4
+  sim_noise_cm: 0.4
+  sim_depth_disturbance_enabled: true
+  sim_depth_wind_cm_s: 10.0
+
+logging:
+  save_video_raw: true
+  save_video_hud: true
+  save_csv: true
+  save_mat: true
+  hud_scale: 1.0

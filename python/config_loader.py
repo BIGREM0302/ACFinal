@@ -136,6 +136,16 @@ def load_config(config_path: str | Path | None = None) -> Dict[str, Any]:
     return cfg
 
 
+def calibration_wall(cfg):
+    """Use the same board as the active calibration, including in manual setup."""
+    if "square_geometry" in cfg:
+        from square_track import generate_synthetic_wall
+    else:
+        from track_extractor import generate_synthetic_wall
+    camera = cfg["camera"]
+    return generate_synthetic_wall(cfg["project"]["mode"], camera["width"], camera["height"])
+
+
 def resolve_video_source(cfg: Dict[str, Any]) -> str | int:
     """Resolve video_source to either camera index (int) or absolute video path (str)."""
     src = cfg["project"].get("video_source", "camera")

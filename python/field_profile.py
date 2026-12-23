@@ -1,10 +1,37 @@
-"""Frozen R423 circle profiles and camera measurements shared by SIM and LIVE."""
+"""Frozen R423 circle and square profiles and camera measurements shared by SIM and LIVE."""
 import cv2
 import numpy as np
 
 PROFILES = {"official": "R10", "backup": "R8"}
+SQUARE_PROFILES = {"official": "S16", "backup": "S18"}
+ROLES = {"circle": PROFILES, "square": SQUARE_PROFILES}
+CONFIGS = {"circle": "config.yaml", "square": "square.yaml"}
 HANDOFF_DELAY_S = 2.9
+SQUARE_DELAY_S = 2.50
 START_X_CM = 50.
+
+
+def apply_square_trial(cfg, code):
+    """The two right-launch controllers, in board-normal centimetres."""
+    if code not in SQUARE_PROFILES.values():
+        raise ValueError(f"Unknown square profile: {code}")
+    axes = cfg["drone"]["axis_mapping"]
+    if axes["x_channel"] != "roll" or axes.get("hold_pitch", 0) != 0:
+        raise ValueError("Square control requires x_channel=roll and zero pitch trim")
+    cfg["project"].update(trial=code, launch_edge="right", early_after_send_s=SQUARE_DELAY_S)
+    pred = dict(recover_width=True, climb_entry=True, pitch_lead=.26,
+                smooth=[9.,16.], brake=[1.,1.], kp=[5.5,10.], damping=[1.7,1.2],
+                # delay, time constant, +RC gain, power, -RC gain, drift
+                model=[[.43,.51,.93,1.62,2.,3.8],[.24,.195,.485,1.73,.521,.6]])
+    # Physical order for both arrays is BR, TR, TL, BL.
+    if code == "S16":
+        pred.update(label="S14 + upper left", release_cm=[4.8,0.,4.2,0.],
+                    lead_s=[.045,.17,.04,.18])
+    else:
+        pred.update(label="integrated + apex", release_cm=[4.8,0.,0.,0.],
+                    lead_s=[.045,.17,.04,.16], bottom_trim=1.,
+                    bottom_pitch_lead=.32, apex_entry=True)
+    cfg["controller"]["square"]["predict"] = pred
 
 
 def apply_trial(cfg, code):
@@ -99,13 +126,15 @@ def floor_hint(frame, start_x, include_board_edge=False, half_width=90):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def placement_reference(root, session, camera, hint=None):
+def placement_reference(root, session, camera, hint=None, *, shape="circle"):
     """First observed preflight placement in this menu session. Display only."""
     import json
     import re
     if not session or not re.fullmatch(r"[0-9]{8}_[0-9]{6}", session):
         return None
-    file = root / f"placement_{session}_right.json"
+    if shape not in ROLES:
+        raise ValueError(shape)
+    file = root / f"placement_{session}_{shape}_right.json"
     view = [camera.get(k) for k in ("index","width","height","roi","flip_horizontal")]
     try:
         if hint and not hint[2] and not file.exists():
