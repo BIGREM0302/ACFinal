@@ -37,7 +37,9 @@ def main():
         print(f"  {key}  {label}")
     print("\n                 Simulation         Tello")
     for role, code in PROFILES.items():
-        print(f"  {role:<8} {code}   SIM {role:<12} LIVE {role}")
+        print(f"  {role:<8} {code:<5} SIM {role:<12} LIVE {role}")
+    print("Place the body centre 50 cm RIGHT facing the board, gap 65 cm.")
+    print("Circle: cyan = board, gold = flight image. Check margins and floor in SIM.")
     print("\nSIM uses the camera when available. LIVE requires the camera and Tello.")
     print("Keep the frame clear during background learning. SPACE once in the HUD.")
     print("L land | Q / ESC land and exit | E emergency motor cut")

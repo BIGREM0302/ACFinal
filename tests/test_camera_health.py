@@ -183,7 +183,7 @@ class CameraHealthTests(unittest.TestCase):
 
     def test_seam_alone_cannot_acquire_but_nearby_drone_can(self):
         cfg = yaml.safe_load((Path(__file__).resolve().parents[1]/"config.yaml").read_text("utf8"))
-        apply_trial(cfg,"Z20")
+        apply_trial(cfg,"R10")
         bg = np.full((180,320,3),175,np.uint8)
         tracker = calibrated_tracker(cfg,[bg],bg,field=True)
         frame = bg.copy()

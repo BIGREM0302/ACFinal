@@ -476,70 +476,86 @@ class FieldVelocity:
 
 
 class SimulatedTelloDriver(BaseDroneDriver):
-    """Dry-Run drone simulator driven by Lab 1 identified 2nd-order dynamics + velocity integration."""
+    """R423 simulation with measured X/Z response and Lab 1 pitch dynamics."""
 
-    def __init__(self, cfg: Dict[str, Any]):
+    def __init__(self, cfg: Dict[str, Any], slow=False):
+        from right_sim import RightSim
+        self.right_sim = RightSim(slow=slow)
         self.cfg = cfg
         ref = cfg["lab1_lab3_reference"]
-        gx_den = ref["Gx_den"]
         gy_den = ref.get("Gy_den", [1.0, 2.4, 4.0])
-        gz_den = ref["Gz_den"]
         # Normalized velocity response G(s) with unit DC gain: G_norm(s) = G(s) / G(0)
-        self.vx_filter = _SecondOrderPlant(gx_den[2], gx_den[1], gx_den[2])
         self.vy_filter = _SecondOrderPlant(gy_den[2], gy_den[1], gy_den[2])
-        self.vz_filter = _SecondOrderPlant(gz_den[2], gz_den[1], gz_den[2])
         self.rc_to_vel = float(ref.get("sim_rc_to_vel_cm_s", 1.4))
-        self.field_response = bool(ref.get("field_response", False))
-        self.drift_x = float(ref.get("sim_drift_x_cm_s",0.)) if self.field_response else 0.
-        self.drift_z = float(ref.get("sim_drift_z_cm_s",0.)) if self.field_response else 0.
-        self.field_residual = ()
-        if self.field_response:
-            from pathlib import Path
-            self.field_residual = np.loadtxt(Path(__file__).with_name("sim_velocity.csv"),
-                                             delimiter=",", ndmin=2)
-            self.vx_filter = FieldVelocity(*ref["sim_x_response"])
-            self.vz_filter = FieldVelocity(*ref["sim_z_response"])
+        self.vx_filter = FieldVelocity(*ref["sim_x_response"])
+        self.vz_filter = FieldVelocity(*ref["sim_z_response"])
         self.noise_cm = float(ref.get("sim_noise_cm", 0.3))
 
         # 3D depth-axis (Y) drift simulation for testing monocular bbox-width depth_hold
         self.depth_disturb_enabled = bool(ref.get("sim_depth_disturbance_enabled", False))
-        self.depth_ref_cm = float(ref.get("sim_depth_ref_cm", 415.0))
-        self.span_at_415_px = float(ref.get("sim_span_at_415_px", 43.5))
-        if not (np.isfinite(self.depth_ref_cm) and self.depth_ref_cm > 0
-                and np.isfinite(self.span_at_415_px) and self.span_at_415_px > 0):
-            raise ValueError("Simulation depth and span must be finite and positive")
+        g = cfg["circle_geometry"]
+        self.depth_ref_cm = float(g["camera_board_cm"] - g["body_board_cm"])
         self.depth_wind_cm_s = float(ref.get("sim_depth_wind_cm_s", 10.0))
         self.depth_cm = self.depth_ref_cm
+        self.plane_scale = 1.
+        self.span_product = None  # Set by configure_projection for the actual image.
         self._depth_gust = 0.0
         self._flight_elapsed_s = 0.0
 
         self.x_cm = 0.0
         self.y_cm = 0.0
+        self.early_lap = None
+        self.takeoff_attempted = False
+        self.takeoff_result = ""
+        self.climb_clock = 0.
+        self.last_sim_state = -1.
         self.is_flying = False
         self.takeoff_pending = False
         self._takeoff_ok: Optional[bool] = None
         self.last_rc = (0, 0, 0, 0)
         self.last_t = time.perf_counter()
 
-    def set_initial_position_cm(self, x_cm: float, y_cm: float) -> None:
-        self.x_cm = float(x_cm)
-        self.y_cm = float(y_cm) - float(self.cfg["lab1_lab3_reference"].get("sim_initial_offset_cm",0.))
+    def configure_projection(self, geometry):
+        # The field model was fitted to apparent centimetres on the board.
+        # Convert lateral/vertical dynamics once, leaving pitch in depth cm.
+        self.depth_ref_cm = self.depth_cm = geometry.nominal
+        self.plane_scale = geometry.nominal / geometry.board_cm
+        span = self.cfg["circle_geometry"]["sim_span_cm"]
+        z = -geometry.center_height + geometry.radius
+        ends = geometry.pixels([[-span/2,z], [span/2,z]])
+        self.span_product = float(np.linalg.norm(ends[1]-ends[0])) * geometry.nominal
+
+        self.right_sim.plane_scale = self.plane_scale
+        self.x_cm = self.right_sim.x
 
     def connect(self) -> bool:
         return True
 
     def takeoff(self) -> bool:
-        self.is_flying = True
-        self.takeoff_pending = False
         self.depth_cm = self.depth_ref_cm
         self._depth_gust = 0.0
         self._flight_elapsed_s = 0.0
         self.vy_filter.y = 0.0
         self.vy_filter.dy = 0.0
-        if self.field_response:
-            self.vx_filter.reset()
-            self.vz_filter.reset()
+        self.vx_filter.reset()
+        self.vz_filter.reset()
         self.last_t = time.perf_counter()
+        self.climb_clock = 0.
+        self.last_sim_state = -1.
+        self.right_sim.started = None
+        self.x_cm = self.right_sim.x
+        self.y_cm = -self.right_sim.climb_cm[0]
+        self.takeoff_attempted = self.takeoff_pending = True
+        self.is_flying = False
+        self.early_lap.begin(self.last_t)
+        return True
+
+    def try_early_lap(self, captured, offset_cm, width, ref):
+        if not self.takeoff_pending or self.is_flying:
+            return False
+        if not self.early_lap.claim(max(self.last_t,captured),captured,offset_cm,width,ref):
+            return False
+        self.is_flying = True
         return True
 
     def takeoff_async(self, initial_up_cm: int = 0) -> None:
@@ -569,42 +585,42 @@ class SimulatedTelloDriver(BaseDroneDriver):
             int(max(-100, min(100, round(d)))),
         )
 
-    def get_depth_scale(self) -> float:
-        """Return pinhole perspective scale factor (D_ref / D_current): >1 closer to camera, <1 closer to wall."""
-        if not self.depth_disturb_enabled:
-            return 1.0
-        return self.depth_ref_cm / self.depth_cm
-
     def projected_span_px(self) -> float:
-        return self.span_at_415_px * 415. / self.depth_cm
+        return self.span_product / self.depth_cm
 
-    def step_physics(self) -> Tuple[float, float]:
+    def step_physics(self, dt=None) -> Tuple[float, float]:
         """Advance simulated 3D drone position (X right, Z down on image plane, Y depth from camera)."""
-        now = time.perf_counter()
-        dt = min(0.1, max(1e-3, now - self.last_t))
+        now = time.perf_counter() if dt is None else self.last_t+dt
+        dt = min(0.1, max(1e-3, now - self.last_t if dt is None else dt))
         self.last_t = now
+        if self.early_lap is not None and (self.takeoff_pending or self.is_flying):
+            t = self.climb_clock
+            self.climb_clock += dt
+            self.y_cm -= (np.interp(t+dt,self.right_sim.climb_s,self.right_sim.climb_cm)
+                          - np.interp(t,self.right_sim.climb_s,self.right_sim.climb_cm))
+            if t-self.last_sim_state >= .095:
+                self.last_sim_state = t
+                self.early_lap.state(now,self.get_state())
+            if self.takeoff_pending and t >= 4.6:
+                self.early_lap.finish()
+                self.is_flying = True
+                self.takeoff_pending = False
+                self.takeoff_result = "SIM"
         if not self.is_flying:
             return self.x_cm, self.y_cm
 
+        elapsed = self._flight_elapsed_s
         self._flight_elapsed_s += dt
         axis_map = self.cfg["drone"]["axis_mapping"]
         a, b, c, _ = self.last_rc
         rc_x = a if axis_map["x_channel"] == "roll" else b
         rc_x *= int(axis_map["x_sign"])
         rc_z = c * int(axis_map["z_sign"])  # in image y-down cm
-
-        # Pass RC commands through Lab 1 2nd-order velocity dynamics
-        factor = 1. if self.field_response else self.rc_to_vel
-        vx = self.vx_filter.step(rc_x * factor, dt)
-        vz = self.vz_filter.step(rc_z * factor, dt)
-        sample = int(self._flight_elapsed_s/.2)
-        if sample < len(self.field_residual):
-            dx, dz = self.field_residual[sample]
-            vx += dx
-            vz += dz
-
-        self.x_cm += (vx+self.drift_x) * dt
-        self.y_cm += (vz+self.drift_z) * dt
+        rc_x,rc_z,drift_x,drift_z = self.right_sim.response(elapsed,rc_x,rc_z)
+        vx = self.vx_filter.step(rc_x, dt)
+        vz = self.vz_filter.step(rc_z, dt)
+        self.x_cm += (vx+drift_x) * dt * self.plane_scale
+        self.y_cm += (vz+drift_z) * dt * self.plane_scale
 
         # Simulate Y-axis depth drift & Lab 1 Gy(s) pitch response (+rc_y moves toward wall -> increases depth_cm)
         if self.depth_disturb_enabled:
@@ -630,10 +646,12 @@ class SimulatedTelloDriver(BaseDroneDriver):
         return noisy_x, noisy_y
 
     def get_state(self) -> Dict[str, Any]:
+        height = round(-self.y_cm)
+        tof = round(-self.y_cm+self.right_sim.tof_offset)
         return {
             "bat": 95,
-            "h": 80 if self.is_flying else 0,
-            "tof": 80 if self.is_flying else 10,
+            "h": height if self.is_flying or self.takeoff_pending else 0,
+            "tof": tof if self.is_flying or self.takeoff_pending else 10,
             "pitch": 0,
             "roll": 0,
             "yaw": 0,

@@ -2,26 +2,32 @@
 import cv2
 import numpy as np
 
-PROFILES = {"official": "Z20", "backup": "Z22"}
+PROFILES = {"official": "R10", "backup": "R8"}
 HANDOFF_DELAY_S = 2.9
+START_X_CM = 50.
 
 
 def apply_trial(cfg, code):
-    """Apply only the selected variant to the shared camera-ready config."""
+    """Freeze the two flight-tested profiles. Only R10 adds right roll trim."""
     if code not in PROFILES.values():
         raise ValueError(f"Unknown circle profile: {code}")
     axes = cfg["drone"]["axis_mapping"]
-    if axes["x_channel"] != "roll" or axes.get("hold_pitch", 0) != 0:
-        raise ValueError("Circle control requires x_channel=roll and zero pitch trim")
-    cfg["project"]["trial"] = code
-    cfg["project"]["early_after_send_s"] = HANDOFF_DELAY_S
-    ctl = cfg["controller"]
-    ctl.pop("finish_lead_relief", None)
-    ctl.pop("entry_velocity", None)
-    if code == "Z20":
-        ctl["finish_lead_relief"] = .75
-    else:
-        ctl["entry_velocity"] = dict(preview_s=.30, gain=2.5, limit=8., fade_s=.85)
+    if (axes["x_channel"] != "roll" or axes.get("hold_pitch", 0) != 0
+            or axes["z_sign"] != -1 or axes["z_channel"] != "throttle"
+            or cfg["camera"]["flip_horizontal"]):
+        raise ValueError("Use the standard R423 axis mapping and unmirrored StreamCam.")
+    geometry = cfg["circle_geometry"]
+    radius = geometry["diameter_cm"] / 2
+    if not radius > START_X_CM:
+        raise ValueError("Right entry must be inside the circle's horizontal span")
+    height = geometry["bottom_cm"] + float(radius - np.sqrt(radius**2 - START_X_CM**2))
+    cfg["project"].update(trial=code, projection="width", early_after_send_s=HANDOFF_DELAY_S,
+                          launch=dict(x_cm=START_X_CM, target_height_cm=height))
+    entry = dict(mode="momentum", duration_s=.78, preview_s=.30, reduction=.70, gap_gain=.095,
+                 left_offset_cm=1.15, left_gain=1., left_preview_deg=18., upper_left_extra_rc=3.)
+    if code == "R10":
+        entry["right_roll_rc"] = 1.65
+    cfg["controller"].update(finish_lead_relief=.75, right_entry=entry)
 
 
 def draw_field_drone(frame, x, y, span):
@@ -99,7 +105,7 @@ def placement_reference(root, session, camera, hint=None):
     import re
     if not session or not re.fullmatch(r"[0-9]{8}_[0-9]{6}", session):
         return None
-    file = root / f"placement_{session}.json"
+    file = root / f"placement_{session}_right.json"
     view = [camera.get(k) for k in ("index","width","height","roi","flip_horizontal")]
     try:
         if hint and not hint[2] and not file.exists():

@@ -76,7 +76,13 @@ def _find_best_red_component(hsv: np.ndarray) -> Tuple[Optional[np.ndarray], Opt
         if cy > fh * 0.94 and bh < fh * 0.12:
             continue
         span_bonus = 1.0 + 0.5 * ((bw + bh) / max(1.0, float(fw + fh)))
-        score = area * span_bonus
+        # A second, square target may share the frame. Prefer the circle
+        # by the roundness of its outer contour, independent of its red area.
+        region = (labels[y:y+bh, x:x+bw] == lbl).astype(np.uint8)
+        contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        outline = max(contours, key=cv2.contourArea)
+        fill = cv2.contourArea(outline) / (bw * bh)
+        score = area * span_bonus / (1. + 12.*abs(fill - np.pi/4))
         if score > best_score:
             best_score = score
             best_lbl = lbl
@@ -187,9 +193,10 @@ def run_auto_calibration(
         x1, y1 = red_bbox[0], red_bbox[1]
         x2, y2 = red_bbox[0] + red_bbox[2], red_bbox[1] + red_bbox[3]
         tw, th = max(1, x2 - x1), max(1, y2 - y1)
-        pad_x = max(70, int(round(0.24 * tw)))
-        pad_top = max(55, int(round(0.20 * th)))
-        pad_bot = max(90, int(round(0.28 * th)))
+        pad_x = max(70, int(round(0.26 * tw)))
+        pad_top = max(55, int(round(0.25 * th)))
+        # Leave room for the near-plane ground projection and the airframe.
+        pad_bot = max(90, int(round(0.55 * th)))
         rx1 = max(0, x1 - pad_x)
         ry1 = max(0, y1 - pad_top)
         rx2 = min(fw, x2 + pad_x)

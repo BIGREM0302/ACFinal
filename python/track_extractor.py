@@ -417,7 +417,7 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
         )
 
 
-def generate_synthetic_wall(mode: str, width: int = 1280, height: int = 720) -> np.ndarray:
+def generate_synthetic_wall(mode: str, width: int = 1280, height: int = 720, *, field=False) -> np.ndarray:
     """Generate a circle for the offline simulator."""
     m = str(mode).strip().lower()
     img = np.full((height, width, 3), (232, 234, 236), dtype=np.uint8)
@@ -428,8 +428,8 @@ def generate_synthetic_wall(mode: str, width: int = 1280, height: int = 720) -> 
     black_bgr = (30, 30, 30)
 
     if m in ("theme1", "theme1_circle", "synthetic", "synthetic_circle"):
-        center = (width // 2, int(height * 0.48))
-        r = int(height * 0.34)
+        center = (width // 2, int(height * (.402 if field else .48)))
+        r = int(height * (.265 if field else .34))
         cv2.circle(img, center, r, red_bgr, 46)
         cv2.circle(img, center, r, white_bgr, 6)
         cv2.drawMarker(img, center, black_bgr, cv2.MARKER_CROSS, 30, 4)

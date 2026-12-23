@@ -36,6 +36,8 @@ def render_hud(
     dry_run: bool,
     mode: str,
     hud_scale: float = 1.0,
+    geometry=None,
+    board_ref=None,
 ) -> np.ndarray:
     """Create side-by-side live HUD frame (Camera+Overlay | Foreground Mask + Telemetry Panel)."""
     h, w = frame_bgr.shape[:2]
@@ -43,7 +45,15 @@ def render_hud(
 
     # 1. Draw Ideal Path (Reference Standard Input)
     wps_int = np.round(ref.waypoints_px).astype(np.int32).reshape(-1, 1, 2)
-    cv2.polylines(left, [wps_int], ref.closed_loop, (255, 255, 0), 2, cv2.LINE_AA)
+    if geometry:
+        step_out = dict(step_out)
+        for key in ("target_px", "nearest_px"):
+            if step_out[key] is not None:
+                step_out[key] = tuple(geometry.pixels(step_out[key]))
+        board = np.rint(board_ref.waypoints_px).astype(np.int32)
+        cv2.polylines(left, [board], True, (255,255,0), 1, cv2.LINE_AA)
+    cv2.polylines(left, [wps_int], ref.closed_loop,
+                  (0,185,255) if geometry else (255,255,0), 2, cv2.LINE_AA)
     if len(ref.waypoints_px) > 0:
         index = step_out.get("entry_idx",0)
         sp = tuple(np.round(ref.waypoints_px[index]).astype(int))
@@ -81,11 +91,12 @@ def render_hud(
     tag = "SIM" if dry_run else "LIVE"
     phase: MissionPhase = step_out["phase"]
     handoff = step_out.get("handoff")
-    cv2.rectangle(left, (0, 0), (w, 34), (20, 20, 20), -1)
+    banner_y = h-34 if geometry and wps_int[:,:,1].min() < 45 else 0
+    cv2.rectangle(left, (0, banner_y), (w, banner_y+34), (20, 20, 20), -1)
     cv2.putText(
         left,
         f"{tag} {step_out['profile']} | {handoff or 'CIRCLE'} | {PHASE_NAMES[phase]}",
-        (10, 23),
+        (10, banner_y+23),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.6,
         (0, 255, 180) if phase != MissionPhase.WAIT_START else (0, 220, 255),
@@ -130,6 +141,11 @@ def render_hud(
         else "NOT DETECTED"
     )
     spd_cm = float(np.hypot(det.velocity_px_s[0], det.velocity_px_s[1]) * px2cm)
+    if geometry and det.centroid_px is not None:
+        xy = geometry.position(det.centroid_px)
+        pos_str = f"X {xy[0]:+.1f} H {-xy[1]:.1f} cm"
+        future = np.asarray(det.centroid_px) + np.asarray(det.velocity_px_s) * .01
+        spd_cm = float(np.linalg.norm(geometry.position(future)-xy)*100.)
     dw = step_out.get("depth_w_px")
     dref = step_out.get("depth_ref_w_px")
     sim_d = drone_state.get("depth_cm")
@@ -192,6 +208,23 @@ def render_hud(
         lines[4] = (f"Lap {step_out.get('lap_deg',0.):.1f}  Assist {step_out.get('crest_assist_rc',0.):+.1f}  "
                     f"PD Z {step_out.get('path_z_rc',0.):+.1f}", (180,240,180))
     observation = step_out.get("descent_event") or step_out.get("diagnostic")
+    if geometry and not step_out.get("takeoff_unconfirmed"):
+        gap = geometry.board_cm - geometry.distance
+        lines[4] = (f"Width gap ~{gap:.1f} cm   Cyan board / Gold aim", (0,210,255))
+        lines[3] = (f"Est zone {step_out.get('zone_label','--')} | {depth_disp}",(235,235,235))
+        if phase == MissionPhase.WAIT_START and not step_out.get("takeoff_pending"):
+            for p in geometry.pixels(geometry.path(4)):
+                cv2.drawMarker(left, tuple(np.rint(p).astype(int)), (0,210,255),
+                               cv2.MARKER_CROSS, 15, 2)
+            if "inspect_cm" in step_out:
+                p = step_out["inspect_cm"]
+                lines[0] = (f"Cursor X {p[0]:+.1f}  H {-p[1]:.1f}  err {geometry.radial(p):+.1f} cm",
+                            (0,225,255))
+            if "launch_floor_px" in step_out:
+                floor = tuple(np.rint(step_out["launch_floor_px"]).astype(int))
+                cv2.drawMarker(left, floor, (255,70,235), cv2.MARKER_TILTED_CROSS, 26, 2)
+                lines[4] = (f"Pink X: body X {step_out['launch_x_cm']:+.0f} cm, gap {geometry.gap_cm:.0f} cm",
+                            (255,110,235))
     if observation:
         lines[4] = ("OBS: " + observation, (60,150,255))
     for i, (txt, col) in enumerate(lines):

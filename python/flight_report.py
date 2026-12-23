@@ -3,7 +3,7 @@ import csv
 import cv2
 import numpy as np
 from scipy.io import loadmat
-from field_profile import PROFILES, floor_hint
+from field_profile import floor_hint
 from field_monitor import flight_window
 
 
@@ -42,7 +42,7 @@ def landing_pixels(folder, rows, landing):
         cap.release()
 
 
-def summarize(folder, cfg):
+def summarize(folder, cfg, *, write_zones=False):
     project = cfg["project"]
     track = cfg["vision_track"]
     sim = project["dry_run"]
@@ -60,6 +60,9 @@ def summarize(folder, cfg):
     lift = touch = None
     rows = []
     events = {}
+    if sim and project.get("launch") and (folder/"timeline.csv").exists():
+        with (folder/"timeline.csv").open(encoding="utf8") as stream:
+            rows = list(csv.DictReader(stream))
     if not sim and (folder/"timeline.csv").exists():
         for file in (folder/"timeline.csv",folder/"landing.csv"):
             if file.exists():
@@ -72,24 +75,23 @@ def summarize(folder, cfg):
             with (folder/"commands.csv").open(encoding="utf8") as stream:
                 command_rows = list(csv.DictReader(stream))
                 events = {(e["command"],e["event"]):float(e["video_s"]) for e in command_rows}
-            if row["trial"] in PROFILES.values():
-                handoff = events.get(("takeoff","early_handoff"))
-                reply = events.get(("takeoff","reply"))
-                start = events.get(("takeoff","sent"))
-                motion = events.get(("rc","first_nonzero"))
-                candidate = events.get(("takeoff","candidate"))
-                row["handoff"] = "EARLY" if handoff is not None else "ACK" if reply is not None else "NONE"
-                if start is not None:
-                    if handoff is not None or reply is not None:
-                        row["handoff_from_send_s"] = round((handoff if handoff is not None else reply)-start,3)
+            handoff = events.get(("takeoff","early_handoff"))
+            reply = events.get(("takeoff","reply"))
+            start = events.get(("takeoff","sent"))
+            motion = events.get(("rc","first_nonzero"))
+            candidate = events.get(("takeoff","candidate"))
+            row["handoff"] = "EARLY" if handoff is not None else "ACK" if reply is not None else "NONE"
+            if start is not None:
+                if handoff is not None or reply is not None:
+                    row["handoff_from_send_s"] = round((handoff if handoff is not None else reply)-start,3)
+                if motion is not None:
+                    row["motion_from_send_s"] = round(motion-start,3)
+                if candidate is not None:
+                    row["candidate_from_send_s"] = round(candidate-start,3)
+                    row["candidate_detail"] = next(e["detail"] for e in command_rows
+                        if e["command"]=="takeoff" and e["event"]=="candidate")
                     if motion is not None:
-                        row["motion_from_send_s"] = round(motion-start,3)
-                    if candidate is not None:
-                        row["candidate_from_send_s"] = round(candidate-start,3)
-                        row["candidate_detail"] = next(e["detail"] for e in command_rows
-                            if e["command"]=="takeoff" and e["event"]=="candidate")
-                        if motion is not None:
-                            row["motion_lead_s"] = round(candidate-motion,3)
+                        row["motion_lead_s"] = round(candidate-motion,3)
             if ("takeoff","reply") in events and ("takeoff","sent") in events:
                 row["takeoff_reply_s"] = round(events["takeoff","reply"]-events["takeoff","sent"],3)
                 if ("rc","first_sent") in events:
@@ -108,9 +110,17 @@ def summarize(folder, cfg):
                 row["airborne_s_est"] = round(touch-lift,2)
                 if ("land","requested") in events:
                     row["land_to_touch_s"] = round(touch-events["land","requested"],3)
-    if not (folder/"data.mat").exists():
+    has_data = (folder/"data.mat").exists()
+    m = loadmat(folder/"data.mat", squeeze_me=True) if has_data else {}
+    if "circle_zones" in cfg:
+        from circle_score import evaluate
+        try:
+            row.update(evaluate(folder, cfg, rows, lift, touch, m, write=write_zones))
+        except (OSError, ValueError, KeyError, IndexError, cv2.error, np.linalg.LinAlgError) as exc:
+            row["zone_window"] = "unavailable"
+            print("[Zones] Unable to score this window:", exc)
+    if not has_data:
         return row
-    m = loadmat(folder/"data.mat", squeeze_me=True)
     limit = None
     if touch is not None and "video_s" in m:
         limit = int(np.searchsorted(np.atleast_1d(m["video_s"]),touch,side="right"))
@@ -122,6 +132,24 @@ def summarize(folder, cfg):
         return np.atleast_1d(m[name])[:limit]
     phase = get("phase_id")
     time = get("time_s")
+    launch = project.get("launch")
+    if launch:
+        row["launch_x_cm"] = launch["x_cm"]
+        if launch["x_cm"]:
+            row["right_mode"] = cfg["controller"].get("right_entry",{}).get("mode","baseline")
+            if sim:
+                row["sim_start"] = project.get("sim_start","normal")
+            for key in ("right_initial_up_cm_s","right_initial_reduction","left_offset_x_rc",
+                        "left_offset_z_rc","right_roll_trim_rc"):
+                if key in m:
+                    values = get(key)
+                    values = values[np.isfinite(values)]
+                    if values.size:
+                        peak = key.endswith("_rc")
+                        row[key+"_peak_abs" if peak else key] = round(
+                            float(np.max(abs(values)) if peak else values[0]),3)
+            if "right_up_reduction_rc" in m and len(get("right_up_reduction_rc")):
+                row["right_up_reduction_rc_peak"] = round(float(np.max(get("right_up_reduction_rc"))),2)
     valid = np.isfinite(get("px_x")) & np.isfinite(get("px_y"))
     tracking = (phase == 2) & valid
     if (row.get("handoff") == "EARLY" and ("takeoff","candidate") in events
@@ -150,9 +178,21 @@ def summarize(folder, cfg):
             first_motion = np.flatnonzero((get("rc_a")!=0)|(get("rc_b")!=0)|(get("rc_c")!=0))
             if first_motion.size and ("takeoff","reply") in events:
                 row["reply_to_motion_cmd_s"] = round(float(get("video_s")[first_motion[0]])-events["takeoff","reply"],3)
+    metric = np.c_[get("real_x_cm"),get("real_y_cm")]
+    path = m["waypoints_cm"]
     if valid[0]:
-        start = np.array([get("px_x")[0], get("px_y")[0]])
-        row["initial_offset_cm"] = round(float(np.linalg.norm(start-m["waypoints_px"][0])*m["px2cm"]),2)
+        row["initial_offset_cm"] = round(float(np.linalg.norm(metric[0]-path[0])),2)
+    if "body_board_est_cm" in m:
+        row["projection"] = project["projection"]
+        row["fit"] = project["projection_fit"]["fit"]
+        gaps = get("body_board_est_cm")
+        row["gap_est_min_cm"] = round(float(gaps.min()),2)
+        row["gap_est_max_cm"] = round(float(gaps.max()),2)
+        if sim and tracking.any():
+            truth = get("sim_signed_err_cm")[tracking]
+            row["sim_true_rmse_cm"] = round(float(np.sqrt(np.mean(truth**2))),2)
+            depth_error = get("camera_body_est_cm")[tracking] - get("sim_depth_cm")[tracking]
+            row["sim_depth_mae_cm"] = round(float(np.mean(abs(depth_error))),2)
     if "span_search_radius" in m:
         row["wide_attempts"] = int((get("span_search_radius") > 33).sum())
         row["last_rc_errno"] = int(get("last_rc_errno")[-1])
@@ -187,8 +227,7 @@ def summarize(folder, cfg):
         err = get("err_radial_cm")[tracking]
         row.update(rmse_cm=round(float(np.mean(err**2)**.5),2),
                    p95_cm=round(float(np.percentile(err,95)),2))
-        dx = get("px_x")[tracking] - m["waypoints_px"][:,0].mean()
-        dz = get("px_y")[tracking] - m["waypoints_px"][:,1].mean()
+        dx, dz = (metric[tracking] - path.mean(axis=0)).T
         angle = np.degrees(np.arctan2(dx,dz)) % 360.
         for sector,mid in (("right",90.),("crest",180.),("left",270.)):
             mask = abs(angle-mid) <= 18.
@@ -209,14 +248,14 @@ def summarize(folder, cfg):
                                  ("return",(angle>=320)&(get("lap_deg")[tracking]>180))):
                 if subset.any():
                     row[label+"_rmse_cm"] = round(float(np.sqrt(np.mean(err[subset]**2))),2)
-            for key in ("finish_lead_delta_rc","finish_z_scale","entry_delta_rc"):
+            for key in ("finish_lead_delta_rc","finish_z_scale"):
                 if key in m:
                     values=get(key)[tracking]
                     if key=="finish_z_scale":
                         values=values-get("finish_scale")[tracking]
                     row[key+"_peak_change"]=round(float(np.max(abs(values))),3)
         circle = valid & np.isin(phase, (2,4,5))
-        delta = np.c_[get("px_x"),get("px_y")][circle] - m["waypoints_px"].mean(axis=0)
+        delta = metric[circle] - path.mean(axis=0)
         theta = np.unwrap(np.arctan2(delta[:,1],delta[:,0]))
         net = get("lap_deg")[-1] if "lap_deg" in m else abs(np.degrees(theta[-1]-theta[0]))
         row["net_deg"] = round(float(net),1)
@@ -245,7 +284,7 @@ def summarize(folder, cfg):
                 row["last_5deg_s"] = round(float(get("video_s")[np.flatnonzero(tracking)[-1]] -
                                                  get("video_s")[idx[0]]),2)
         if touch is not None and row["reason"] == "path_end" and net >= 360:
-            row["under_20s_est"] = touch-lift < 20.
+            row["airborne_under_20s_est"] = touch-lift < 20.
     if "rc_gap_ms" in m and not sim:
         row["max_rc_gap_ms"] = round(float(get("rc_gap_ms").max()),2)
     if "descent_correction_rc" in m:
@@ -258,14 +297,39 @@ def summarize(folder, cfg):
 
 
 def report_run(folder, cfg):
-    row = summarize(folder, cfg)
+    row = summarize(folder, cfg, write_zones=True)
     with (folder / "summary.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=row)
         writer.writeheader()
         writer.writerow(row)
     print(f"[{row['mode']} {row['trial']}] {row['reason']} | "
-          f"track {row.get('tracking_s','--')} s | RMSE {row.get('rmse_cm','--')} cm | "
-          f"lap {row.get('net_deg','--')} deg")
+          f"track {row.get('tracking_s','--')} s | lap {row.get('net_deg','--')} deg")
+    if "zone_all_in_pct" in row:
+        if "score_duration_s" in row:
+            print(f"[Estimate] First red -> lap complete {row['score_duration_s']:.2f} s | "
+                  f"first red -> tracking {row['red_to_track_s']:.2f} s")
+        print(f"[Zones] {row['zone_window']} | assumed I <= {row['assumed_inner_cm']} cm, "
+              f"III >= {row['assumed_far_cm']} cm")
+        print(f"I {row['zone_all_in_s']:.2f}s ({row['zone_all_in_pct']:.1f}%) | "
+              f"II {row['zone_all_near_s']:.2f}s | III {row['zone_all_far_s']:.2f}s | "
+              f"unknown {row['zone_all_unknown_s']:.2f}s | longest out {row['zone_all_longest_out_s']:.2f}s")
+    elif row["mode"] == "LIVE":
+        print("[Zones] Missing first red or lap completion:",row.get("score_status","unavailable"))
+    print(f"Diagnostic tracking RMSE {row.get('rmse_cm','--')} cm")
+    if "zone_entry_1p6_in_pct" in row:
+        print(f"[Right entry] First {row['zone_entry_1p6_duration_s']:.2f} s of tracking | "
+              f"I {row['zone_entry_1p6_in_pct']:.1f}% | III {row['zone_entry_1p6_far_s']:.2f} s")
+        print(f"[R] X +5 cm in {row.get('right_x5_s','--')} s | "
+              f"left 220-285 deg I {row.get('zone_left_220_285_in_pct','--')}%")
+        print(f"[Arc I] right 75-145 {row.get('zone_right_75_145_in_pct','--')}% | "
+              f"upper left 220-255 {row.get('zone_upper_left_220_255_in_pct','--')}% | "
+              f"exit 285-320 {row.get('zone_exit_285_320_in_pct','--')}%")
+    if "sim_red_lap_s" in row:
+        print(f"[SIM model] First red -> complete {row['sim_red_lap_s']:.2f} s | "
+              f"I {row['sim_red_in_pct']:.1f}% | III {row['sim_red_far_s']:.2f} s")
+    if "sim_true_rmse_cm" in row:
+        print(f"[SIM] Plant RMSE {row['sim_true_rmse_cm']} cm | "
+              f"depth estimate MAE {row['sim_depth_mae_cm']} cm (tracking only)")
     if row["mode"] == "LIVE":
         print(f"Estimated lift to touchdown {row.get('airborne_s_est','--')} s | "
               f"land reply {row['land_reply']} | {row['ground_check']}")

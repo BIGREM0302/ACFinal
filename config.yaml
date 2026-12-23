@@ -40,8 +40,24 @@ camera:
   height: 720
   fps: 30
   flip_horizontal: false
-  px2cm: 0.47622
-  roi: [415, 90, 444, 596]
+  px2cm: 0.4453
+  roi: [387, 6, 585, 693]
+
+# Field measurements for R10 and R8. Normal distances, not slant range.
+circle_geometry:
+  camera_height_cm: 110.0
+  camera_board_cm: 430.0
+  camera_right_cm: 0.0
+  bottom_cm: 60.0
+  diameter_cm: 150.0
+  body_board_cm: 65.0
+  sim_span_cm: 17.25  # apparent silhouette inferred from Z20, not a ruler measurement
+  side_growth_ratio: 0.035  # tentative silhouette widening at x=75 cm
+
+# Experimental scoring only. No flight decisions.
+circle_zones:
+  inner_inclusive_cm: 2.5
+  far_inclusive_cm: 5.0
 
 vision_drone:
   method: bg_diff
@@ -80,9 +96,9 @@ vision_drone:
   ignore_initial_seam: true
 
 vision_track:
-  red_hsv_low1: [0, 103, 92]
-  red_hsv_high1: [11, 255, 255]
-  red_hsv_low2: [170, 103, 92]
+  red_hsv_low1: [0, 107, 93]
+  red_hsv_high1: [9, 255, 255]
+  red_hsv_low2: [171, 107, 93]
   red_hsv_high2: [179, 255, 255]
   track_min_area_px: 1500
   loop_direction: ccw
@@ -226,40 +242,13 @@ controller:
   finish_descent_keep: 0.65
 
 lab1_lab3_reference:
-  Gx_num: [1.0]
-  Gx_den: [1.0, 0.9, 1.0]
-  Gy_num: [4.0]
   Gy_den: [1.0, 2.4, 4.0]
-  Gz_num: [12.25]
-  Gz_den: [1.0, 5.6, 12.25]
-  lab3_Cx:
-    kp: 5.3387
-    ki: 2.3982
-    kd: 2.7814
-    tf: 0.0027
-  lab3_Cy:
-    kp: 18.2935
-    ki: 19.3111
-    kd: 3.9556
-    tf: 0.0005377
-  lab3_Cz:
-    kp: 2.7718
-    ki: 5.4703
-    kd: 0.3489
-    tf: 0.0016
   sim_rc_to_vel_cm_s: 1.4
   sim_noise_cm: 0.4
   sim_depth_disturbance_enabled: true
-  sim_depth_ref_cm: 415.0
-  sim_span_at_415_px: 43.5
   sim_depth_wind_cm_s: 10.0
-  field_response: true
   sim_x_response: [1.758, 0.4155, 0.519]
   sim_z_response: [0.661, 0.21, 0.215, 1.6085]
-  sim_initial_offset_cm: 9.0
-  sim_fit: '202850'
-  sim_drift_x_cm_s: -6.4
-  sim_drift_z_cm_s: -0.276
 
 logging:
   save_video_raw: true

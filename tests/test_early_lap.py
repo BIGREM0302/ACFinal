@@ -31,7 +31,7 @@ class EarlyTests(unittest.TestCase):
             self.assertTrue(p.finish())
 
     def test_response_and_cancellation_exclude_late_handoff(self):
-        p=EarlyLap("Z20")
+        p=EarlyLap("R10")
         p.begin(0.)
         self.assertFalse(p.finish())
         self.assertFalse(sample(p,4.))
@@ -41,14 +41,14 @@ class EarlyTests(unittest.TestCase):
         for kwargs in (dict(tof=10),dict(tof=114),dict(h=0),dict(pitch=20),dict(roll=15),
                        dict(telemetry=False),dict(age=.3),dict(ref=None),dict(width=None),
                        dict(width=61),dict(x=80.),dict(z=-40.),dict(z=float("nan"))):
-            p=EarlyLap("Z20")
+            p=EarlyLap("R10")
             p.begin(0.)
             self.assertFalse(sample(p,4.,**kwargs),kwargs)
             self.assertTrue(sample(p,5.),kwargs)
 
     def test_motion_or_repeated_images_defer_claim(self):
         for duplicate in (True,False):
-            p=EarlyLap("Z20")
+            p=EarlyLap("R10")
             p.begin(0.)
             for i in range(30):
                 t=3.+i/30
@@ -60,7 +60,7 @@ class EarlyTests(unittest.TestCase):
     def test_candidate_does_not_restart_lap_or_assume_sdk_success(self):
         for response in (b"ok",b"error"):
             d=TelloUDPDriver({"drone":{}})
-            d.early_lap=EarlyLap("Z20")
+            d.early_lap=EarlyLap("R10")
             d.takeoff_pending=True
             sock=d.cmd_sock=FakeSocket([])
             def receive(size):
@@ -84,7 +84,7 @@ class EarlyTests(unittest.TestCase):
     def test_existing_ack_and_rejection_paths(self):
         for response in (b"ok",b"error"):
             d=TelloUDPDriver({"drone":{}})
-            d.early_lap=EarlyLap("Z22")
+            d.early_lap=EarlyLap("R8")
             d.cmd_sock=FakeSocket([(response,(d.ip,d.cmd_port))])
             self.assertEqual(d.takeoff(),response==b"ok")
             self.assertEqual(d.is_flying,response==b"ok")

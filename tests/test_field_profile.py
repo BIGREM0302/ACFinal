@@ -8,7 +8,6 @@ from field_profile import (PROFILES, apply_trial, draw_field_drone,
 from vision_tracker import DroneVisionTracker
 from field_session import command_for, SETUP
 from field_monitor import DescentMonitor, airborne_times, flight_window
-from tello_driver import SimulatedTelloDriver
 from mission_manager import MissionManager, MissionPhase
 from track_extractor import SceneReference
 
@@ -96,7 +95,7 @@ class FieldTests(unittest.TestCase):
         self.assertIsNone(field_span(frame,bg,(72,48),settings)[0])
 
     def test_dark_drone_over_red(self):
-        apply_trial(self.cfg, "Z20")
+        apply_trial(self.cfg, "R10")
         tracker = DroneVisionTracker(self.cfg)
         bg = np.full((96,144,3), (30,30,140),np.uint8)
         tracker.learn_background_frame(bg)
@@ -106,7 +105,7 @@ class FieldTests(unittest.TestCase):
         self.assertTrue(tracker.update(frame,1/30).found)
 
     def test_net_turn_both_directions(self):
-        apply_trial(self.cfg, "Z20")
+        apply_trial(self.cfg, "R10")
         for _ in range(2):
             mission = MissionManager(self.cfg,self.ref,.5)
             mission.start_mission()
@@ -118,7 +117,7 @@ class FieldTests(unittest.TestCase):
             self.ref.waypoints_px = self.ref.waypoints_px[::-1]
 
     def test_prelock_is_passive_and_requires_fresh_evidence(self):
-        apply_trial(self.cfg, "Z20")
+        apply_trial(self.cfg, "R10")
         self.m = MissionManager(self.cfg,self.ref,.5)
         for i in range(40):
             self.m.observe_ascent(43,80,i<15,True)
@@ -136,7 +135,7 @@ class FieldTests(unittest.TestCase):
         self.assertEqual(out["diagnostic"],"persistent_scale_error")
 
     def test_entry_and_full_turn_away_from_bottom(self):
-        apply_trial(self.cfg, "Z20")
+        apply_trial(self.cfg, "R10")
         self.m = MissionManager(self.cfg,self.ref,.5)
         self.m.start_mission()
         self.point=self.ref.waypoints_px[9]
@@ -153,7 +152,7 @@ class FieldTests(unittest.TestCase):
         self.assertEqual(out["phase"],MissionPhase.LANDED)
 
     def test_full_turn_outside_entry_keeps_tracking_until_return(self):
-        self.begin_depth_trial("Z20")
+        self.begin_depth_trial("R10")
         for point in self.ref.waypoints_px[1:]:
             self.point = point
             self.assertFalse(self.feed(45)["should_land"])
@@ -176,7 +175,7 @@ class FieldTests(unittest.TestCase):
         self.feed(45, 32)
 
     def test_finish_lead_only_during_descent(self):
-        for code,lead in (("Z22",-16.),("Z20",-4.)):
+        for code,lead in (("R8",-4.),("R10",-4.)):
             self.begin_depth_trial(code)
             self.assertAlmostEqual(self.m._finish_z_scale(.5,.3),.825)
             self.assertAlmostEqual(self.m._finish_z_lead(-16.,.5,.3),lead)
@@ -184,51 +183,6 @@ class FieldTests(unittest.TestCase):
                 self.assertEqual(self.m._finish_z_lead(-16.,scale,z),-16.)
                 self.assertEqual(self.m._finish_z_scale(scale,z),scale)
             self.assertEqual(self.m._finish_z_lead(16.,.5,.3),16.)
-
-    def test_z22_vertical_error_sign_cap_and_fade(self):
-        self.begin_depth_trial("Z22")
-        m=self.m
-        m.phase_elapsed_s=.1
-        m.lap_deg=0.
-        self.assertEqual(m._entry_correction(None,5.),0.)
-        self.assertEqual(m._entry_correction(-30.,4.),8.)
-        self.assertEqual(m._entry_correction(30.,-4.),-8.)
-        self.assertEqual(m._entry_correction(12.,5.),0.)
-        self.assertEqual(m._entry_correction(-12.,-5.),0.)
-        self.assertGreater(m._entry_correction(-8.,4.),0.)
-        m.lap_deg=15.
-        self.assertEqual(m._entry_correction(-8.,4.),0.)
-        m.lap_deg=0.
-        m.phase_elapsed_s=.85
-        self.assertEqual(m._entry_correction(-8.,4.),0.)
-
-    def test_z22_measurement_history_at_transition_and_no_retrigger(self):
-        from copy import deepcopy
-        observed=[]
-        for code in ("Z20","Z22"):
-            c=deepcopy(self.cfg)
-            apply_trial(c,code)
-            m=MissionManager(c,self.ref,.5)
-            m.ascent_ref=45.
-            m.start_mission()
-            samples=[]
-            for j in range(45):
-                y=self.point[1]-6.-min(8.,j*.6)
-                pt=(200.,y)
-                s=m.step(1/30,pt,span_px=45.)
-                samples.append(s)
-                self.assertFalse(s["should_land"])
-            observed.append(samples)
-            if code=="Z22":
-                self.assertTrue(any(s["entry_delta_rc"]>0 for s in samples))
-                self.assertTrue(all(s["entry_delta_rc"]==0 for s in samples[-10:]))
-                self.assertEqual(m.step(1/30,None,span_px=None)["entry_delta_rc"],0.)
-                m.start_mission()
-                self.assertFalse(m._entry_history)
-                self.assertEqual(m._entry_clock,0.)
-        self.assertEqual([s["phase"] for s in observed[0]],[s["phase"] for s in observed[1]])
-        self.assertTrue(all(s["entry_delta_rc"]==0 for s in observed[0]))
-        self.assertTrue(any(a["rc"][2]>b["rc"][2] for a,b in zip(*observed)))
 
     def test_effort_and_unresolved_drift_never_request_landing(self):
         for code in PROFILES.values():
@@ -257,10 +211,10 @@ class FieldTests(unittest.TestCase):
 
     def test_selection_is_explicit(self):
         from main import parse_args
-        for choice in ("", "LIVE", "official", "LIVE Z20", "LIVE A", "SIM Y3", "LIVE official extra", "R"):
+        for choice in ("", "LIVE", "official", "LIVE Z20", "LIVE geo-r10", "SIM R8", "LIVE A", "SIM Y3", "LIVE official extra", "R"):
             self.assertIsNone(command_for(choice, "batch"))
         for run in ("SIM", "LIVE"):
-            for role, code in (("official", "Z20"), ("backup", "Z22")):
+            for role, code in (("official", "R10"), ("backup", "R8")):
                 cmd = command_for(run + " " + role, "batch")
                 args = parse_args(cmd[4:])
                 self.assertEqual((args.run, PROFILES[args.profile]), (run, code))
@@ -274,11 +228,12 @@ class FieldTests(unittest.TestCase):
         from copy import deepcopy
         a = deepcopy(self.cfg)
         b = deepcopy(self.cfg)
-        apply_trial(a, "Z20")
-        apply_trial(b, "Z22")
-        self.assertEqual(a["controller"].pop("finish_lead_relief"), .75)
-        self.assertEqual(b["controller"].pop("entry_velocity"),
-                         dict(preview_s=.30, gain=2.5, limit=8., fade_s=.85))
+        apply_trial(a, "R10")
+        apply_trial(b, "R8")
+        self.assertEqual(PROFILES, {"official": "R10", "backup": "R8"})
+        self.assertEqual(a["project"]["launch"], b["project"]["launch"])
+        self.assertEqual(a["controller"]["finish_lead_relief"], .75)
+        self.assertEqual(a["controller"]["right_entry"].pop("right_roll_rc"), 1.65)
         self.assertEqual(a["controller"], b["controller"])
         self.assertEqual(a["controller"]["finish_descent_keep"], .65)
         self.assertEqual(a["drone"]["initial_up_cm"], 0)

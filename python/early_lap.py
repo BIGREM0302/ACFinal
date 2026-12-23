@@ -37,7 +37,9 @@ class EarlyLap:
     def state(self, stamp, packet):
         # Count actual packets, not a cached sample once per camera frame.
         with self.lock:
-            if self.closed or self.sent_at is None or stamp < self.sent_at:
+            if self.sent_at is None or stamp < self.sent_at:
+                return
+            if self.closed:
                 return
             tof,h,roll,pitch = (packet.get(k,math.nan) for k in ("tof","h","roll","pitch"))
             if not (70 <= tof <= 92 and h >= 25 and abs(roll) <= 10 and abs(pitch) <= 10):

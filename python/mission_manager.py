@@ -130,9 +130,11 @@ class MissionManager:
         self.trial_circle = bool(cfg["project"].get("trial") and ref.closed_loop)
         self.finish_lead_relief = ccfg.get("finish_lead_relief",0.) if self.trial_circle else 0.
         self.finish_descent_keep = ccfg.get("finish_descent_keep",0.) if self.trial_circle else 0.
-        self.entry_velocity = ccfg.get("entry_velocity") if self.trial_circle else None
-        self._entry_history = deque(maxlen=24)
-        self._entry_clock = 0.
+        self.right_entry = ccfg.get("right_entry") if self.trial_circle else None
+        self._right_z_history = deque(maxlen=12)
+        self._right_clock = 0.
+        self._right_ratio = None
+        self._right_vz = self._right_initial_vz = None
         self.circle_preview = cfg["controller"].get("circle_preview") if self.trial_circle else None
         if self.circle_preview:
             self.finish_brake_cm = self.circle_preview["brake_cm"]
@@ -145,6 +147,7 @@ class MissionManager:
         if self.trial_circle:
             self._center = self.waypoints_px.mean(axis=0)
             relative = self.waypoints_px - self._center
+            self._radius = math.hypot(*relative[0])
             angles = np.unwrap(np.arctan2(relative[:, 1], relative[:, 0]))
             self._direction = 1 if angles[-1] > angles[0] else -1
         self._corner_span = 8
@@ -182,19 +185,66 @@ class MissionManager:
         mid = len(slopes)//2
         return .5*(slopes[mid]+slopes[-1-mid])
 
-    def _entry_correction(self, rate, error_z):
-        """Z22. During entry, correct predicted motion away from the lower arc."""
-        cfg = self.entry_velocity
-        if not cfg or rate is None or self.phase_elapsed_s >= cfg["fade_s"] or self.lap_deg >= 15.:
+    def _right_entry(self, point, uz, ffz, valid):
+        """Latch vertical momentum at handoff. Positive image Z points down."""
+        cfg = self.right_entry
+        age = self.phase_elapsed_s
+        if (not cfg or age >= cfg["duration_s"] or self.lap_deg >= 25.
+                or not valid or point is None):
             return 0.
-        # Image Z increases downwards. Allow motion that closes the gap.
-        drift = -rate*cfg["preview_s"]
-        predicted = error_z + drift
-        if predicted*drift <= 0.:
+        dx, dz = point[0]-self._center[0], point[1]-self._center[1]
+        if dx <= 0 or dz <= 0 or ffz >= 0:
             return 0.
-        effort = min(cfg["limit"], cfg["gain"]*min(abs(drift),abs(predicted)))
-        fade = min(1., (cfg["fade_s"]-self.phase_elapsed_s)/.35, (15.-self.lap_deg)/6.)
-        return math.copysign(effort*fade, drift)
+        if self._right_ratio is None:
+            self._right_initial_vz = self._right_vz
+            vz = max(-25.,min(25.,self._right_vz or 0.))
+            gap = (dz-math.sqrt(max(0.,self._radius**2-dx**2)))*self.px2cm
+            predicted_gap = gap+cfg["preview_s"]*vz
+            self._right_ratio = max(0.,min(1.,cfg["reduction"]-cfg["gap_gain"]*predicted_gap))
+        fraction = max(0.,min(1.,age/cfg["duration_s"]))
+        weight = (1.-fraction*fraction*(3.-2.*fraction))*min(1.,(25.-self.lap_deg)/7.)
+        # Only reduce upward effort. Do not issue a descent or change depth hold.
+        return min(max(0.,-uz),-ffz*self._right_ratio*weight)
+
+    def _left_offset(self, point, valid):
+        """Upper-left lead and bounded outward correction on the descending arc."""
+        cfg = self.right_entry
+        if not valid or not cfg:
+            return 0.,0.
+        dx,dz = point[0]-self._center[0],point[1]-self._center[1]
+        angle = math.degrees(math.atan2(dx,dz)) % 360.
+        ahead = angle+cfg["left_preview_deg"]
+        fade = max(0.,min(1., (ahead-220.)/16., (285.-ahead)/16.))
+        # Add a short lead before the repeated inward dip at 220-255.
+        # The roll response is slower than throttle. Bias mostly leftward,
+        # taper on the outside and retain only the radial term from 235 deg.
+        early = max(0.,min(1.,(angle-187.)/14.,(235.-angle)/16.))
+        if fade <= 0. and early <= 0.:
+            return 0.,0.
+        radius = math.hypot(dx,dz)
+        inward = (self._radius-radius)*self.px2cm
+        effort = cfg["left_gain"]*min(cfg["left_offset_cm"],max(0.,inward))
+        gain = fade*fade*(3.-2.*fade)*effort/max(radius,1e-6)
+        extra = 0.
+        if early > 0.:
+            scale = min(1.,max(0.,(2.+inward)/1.5))
+            extra = cfg["upper_left_extra_rc"]*early*early*(3.-2.*early)*scale
+        return dx*gain-extra,dz*gain-.45*extra
+
+    def _right_roll(self, point, valid):
+        """R10. Smoothly ease rightward roll ahead of the rightmost point."""
+        if not valid or not self.right_entry or "right_roll_rc" not in self.right_entry:
+            return 0.
+        dx,dz = point[0]-self._center[0],point[1]-self._center[1]
+        angle = math.degrees(math.atan2(dx,dz)) % 360.
+        fade = min(1., (angle-62.)/16., (115.-angle)/16.)
+        if fade <= 0.:
+            return 0.
+        # Ease in as we approach the line from inside. At 2.5 cm inward
+        # (or deeper) leave recovery entirely to the original controller.
+        error = (math.hypot(dx,dz)-self._radius)*self.px2cm
+        level = min(1.,max(0.,1.+error/2.5))
+        return -self.right_entry["right_roll_rc"]*fade*fade*(3.-2.*fade)*level
 
     def _damp_descent(self, u_z, down_rate, ff_z, err_z):
         """Positive image Z points down. Only oppose excess downward speed."""
@@ -229,8 +279,9 @@ class MissionManager:
 
     def start_mission(self) -> None:
         self._height_history.clear()
-        self._entry_history.clear()
-        self._entry_clock = 0.
+        self._right_ratio = None
+        self._right_initial_vz = None
+        # Preserve the measured climb across WAIT_START -> TAKEOFF_HOVER.
         self._path_samples.clear()
         self._arc_positions.clear()
         self.arc_vx = None
@@ -280,7 +331,7 @@ class MissionManager:
         return scale + (1.-scale)*self.finish_descent_keep*fade
 
     def _finish_z_lead(self, lead, scale, tangent_z):
-        """Z20. Trim only the upward derivative term during final deceleration."""
+        """Trim only the upward derivative term during final deceleration."""
         if not self.finish_lead_relief or scale >= 1. or lead >= 0. or tangent_z <= 0.:
             return lead
         fade = min(1., (1.-scale)/.30, tangent_z/.15)
@@ -695,8 +746,12 @@ class MissionManager:
         finish_scale = 1.
         finish_z_scale = 1.
         finish_lead_delta = 0.
-        entry_rate = None
-        entry_delta = 0.
+        right_z = left_x = left_z = right_roll = 0.
+        if self.right_entry and self.phase in (
+                MissionPhase.WAIT_START, MissionPhase.TAKEOFF_HOVER, MissionPhase.GO_TO_START):
+            self._right_clock += dt
+            z = drone_px[1] if drone_px is not None and span_px is not None and not span_issue else None
+            self._right_vz = self._vertical_rate(self._right_z_history,self._right_clock,z,repeated)
         lead_x = lead_z = 0.
         arc_trim = 0.
         descent_blend = roll_before_preview = 0.
@@ -742,13 +797,6 @@ class MissionManager:
         elif self.saturation_s >= 2.5:
             diagnostic = "pitch_saturated"
 
-        if self.entry_velocity and (self.phase in (MissionPhase.TAKEOFF_HOVER,MissionPhase.GO_TO_START)
-                or (self.phase == MissionPhase.TRACKING and self.phase_elapsed_s < self.entry_velocity["fade_s"])):
-            # An independent clock preserves fresh samples across phase transitions.
-            self._entry_clock += dt
-            measured = drone_px is not None and span_px is not None and self.depth_valid
-            entry_rate = self._vertical_rate(self._entry_history,self._entry_clock,
-                                             drone_px[1] if measured else None,repeated)
         if self.descent_feedback and self.phase == MissionPhase.TRACKING:
             usable = drone_px is not None and span_px is not None and self.depth_valid
             down_rate = self._down_rate(drone_px[1] if usable else None, repeated)
@@ -758,8 +806,6 @@ class MissionManager:
             waiting_for_width = self.depth_enabled and not self.depth_valid
             if waiting_for_width and self.phase_elapsed_s >= 2.0:
                 diagnostic = span_issue or "width_reference"
-            # Stay neutral while acquiring the initial reference. The same
-            # hover can resume on fresh observations, even after a long gap.
             if not waiting_for_width and self.phase_elapsed_s >= self.takeoff_hover_s:
                 self.phase_elapsed_s = 0.0
                 self.wp_idx = 0
@@ -933,11 +979,14 @@ class MissionManager:
                     drone_px, nearest_px, span_px is not None and self.depth_valid, repeated)
                 u_x += path_x_rc
                 u_z += path_z_rc
-                entry_delta = self._entry_correction(entry_rate,(nearest_px[1]-drone_px[1])*self.px2cm)
-                u_z += entry_delta
                 damped_z = self._damp_descent(u_z, down_rate, ff_z_raw, err_z_cm)
                 correction_rc = u_z-damped_z
-                rc = self._map_xz_to_rc(u_x, damped_z, self._compute_depth_u_y())
+                if self.right_entry:
+                    valid_entry = span_px is not None and self.depth_valid and not span_issue
+                    right_z = self._right_entry(drone_px, damped_z, ff_z_raw, valid_entry)
+                    left_x,left_z = self._left_offset(drone_px,valid_entry)
+                    right_roll = self._right_roll(drone_px,valid_entry)
+                rc = self._map_xz_to_rc(u_x+left_x+right_roll, damped_z+right_z+left_z, self._compute_depth_u_y())
 
                 # Completion check
                 if self.ref.closed_loop:
@@ -1003,8 +1052,12 @@ class MissionManager:
             "finish_scale": finish_scale,
             "finish_z_scale": finish_z_scale,
             "finish_lead_delta_rc": finish_lead_delta,
-            "entry_rate_cm_s": entry_rate,
-            "entry_delta_rc": entry_delta,
+            "right_up_reduction_rc": right_z,
+            "right_initial_up_cm_s": -self._right_initial_vz if self._right_initial_vz is not None else None,
+            "right_initial_reduction": self._right_ratio,
+            "left_offset_x_rc": left_x,
+            "left_offset_z_rc": left_z,
+            "right_roll_trim_rc": right_roll,
             "lead_x_rc": lead_x,
             "lead_z_rc": lead_z,
             "arc_trim_rc": arc_trim,
