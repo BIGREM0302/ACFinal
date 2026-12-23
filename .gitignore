@@ -1,5 +1,9 @@
 # Local recordings and analysis outputs
 /logs/
+/laser/logs/
+/laser/sim_results/
+/laser/alignment.yaml
+*.avi
 /latest_exp/
 *.mp4
 *.mat

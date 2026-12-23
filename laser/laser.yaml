@@ -1,0 +1,64 @@
+project:
+  output_dir: logs
+  purpose: laser_platform
+camera:
+  index: 1
+  backend: dshow
+  width: 1280
+  height: 720
+  fps: 30
+  flip_horizontal: false
+  roi: [0, 0, 0, 0]
+# cm. Use the white board, including its blank margins.
+geometry:
+  board_width: 175
+  board_height: 250
+  camera_height: 110
+  camera_board: 430
+  camera_right: 0
+  body_board: 65
+  guarded_width: 16.5  # approximate, including prop guards
+  clearance_cm: 6  # additional planning margin per side (not measured clearance)
+  platform_board: 65
+  platform_width: 30
+  platform_depth: 30
+  platform_height: 20  # approximate height of the top surface above the floor
+  platform_offset_from_C_x: 0  # approximate lateral alignment, measured by operator
+  blue_side: 20
+  B_height: 235
+  C_height: 65
+  obstacle_width: 50
+  obstacle_height: 20
+  B_bottom_to_obstacle_top: 20
+  # Rounded board-plane model from the Dec 24 survey. Lengths follow the
+  # red centerline between turns.
+  red_width: 20
+  A_lower_edge: 25
+  first_turn_height: 85
+  left_length: 70
+  up_length: 65
+  right_length: 55
+  pre_arc_up_length: 10
+  arc_radius: 75
+  arc_connection: upward_tangent_then_quarter_turn_left
+  # Bridge the arc endpoint to the detected B center (roughly 13-14 cm).
+survey:
+  source: R423_board_20261224
+  coordinates: [right_from_board_center_cm, height_above_floor_cm]
+  final_step: green_near_C
+  # Rounded anchors. Re-estimate from the board after moving the camera.
+  A_x: 72.5
+  B_x: -30
+  C_x: -72.5
+  obstacle_left_x: -66
+race:
+  laser: green
+  operator: teammate
+  launch: below_A
+  require_B_and_C: true
+  operator_preference: left  # guidance follows the observed side
+  obstacle_clearance: whole_airframe
+  finish: platform_flag
+  primary: start_signal_to_flag_seconds
+  secondary: AB_board_normal_rmse_cm
+  penalty_rule: null

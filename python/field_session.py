@@ -1,4 +1,4 @@
-"""Single menu for circle and square setup and one manually selected run at a time."""
+"""Single menu for C/S releases and the experimental T course."""
 from datetime import datetime
 import subprocess
 import sys
@@ -50,6 +50,7 @@ def show_menu(shape, session):
 def main():
     session = datetime.now().strftime("%Y%m%d_%H%M%S")
     shapes = {"c": "circle", "s": "square"}
+    laser = FINAL_DIR / "laser" / "session.py"
     shape = None
     while True:
         try:
@@ -57,11 +58,17 @@ def main():
                 prompt = "C Circle (R10/R8) | S Square (S16/S18) | Q quit"
             else:
                 prompt = f"{shape.upper()} | 1-6 / SIM or LIVE + official or backup / C / S / Q"
+            if laser.is_file():
+                prompt += " | T Laser"
             choice = input("\n" + prompt + " > ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             return
         if choice == "q":
             return
+        if choice == "t" and laser.is_file():
+            subprocess.run([sys.executable, "-B", "-u", str(laser), session], cwd=laser.parent)
+            shape = None
+            continue
         if choice in shapes:
             shape = shapes[choice]
             show_menu(shape, session)

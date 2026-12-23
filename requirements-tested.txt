@@ -1,0 +1,6 @@
+# Windows x64, CPython 3.12.14. Field environment used for this handoff.
+-r requirements.txt
+numpy==2.5.5
+opencv-python==5.1.0.95
+PyYAML==6.0.5
+scipy==1.18.1
