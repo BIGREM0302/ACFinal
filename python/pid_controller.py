@@ -1,7 +1,7 @@
 """Discrete PIDF controller with first-order derivative filter and anti-windup (Lab 3 integration)."""
 
 from dataclasses import dataclass
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Optional, Tuple
 
 
 @dataclass
@@ -49,10 +49,14 @@ class PIDFController:
         feedforward: float = 0.0,
         deadband_rc: float = 0.0,
         min_effective_rc: float = 0.0,
+        output_min: Optional[float] = None,
+        output_max: Optional[float] = None,
     ) -> Tuple[float, Dict[str, float]]:
-        """Compute PIDF control output with anti-windup and saturation."""
+        """Compute PIDF control output with anti-windup and (optionally asymmetric) saturation."""
         dt = max(float(dt), 1e-3)
         p = self.params
+        lo_lim = -float(output_limit) if output_min is None else float(output_min)
+        hi_lim = float(output_limit) if output_max is None else float(output_max)
 
         # Deadband on small position error to avoid hovering jitter
         eff_err = 0.0 if abs(error) < p.error_deadband_cm else float(error)
@@ -83,21 +87,22 @@ class PIDFController:
         u_unsat = p_term + i_term + d_term + feedforward
 
         # Conditional integration anti-windup: if saturated and error pushes deeper into saturation, freeze I
-        if abs(u_unsat) > output_limit:
-            if (u_unsat > 0 and eff_err > 0) or (u_unsat < 0 and eff_err < 0):
-                i_term = p.ki * self.integral
-                u_unsat = p_term + i_term + d_term + feedforward
-            else:
-                self.integral = next_integral
+        if u_unsat > hi_lim and eff_err > 0:
+            i_term = p.ki * self.integral
+            u_unsat = p_term + i_term + d_term + feedforward
+        elif u_unsat < lo_lim and eff_err < 0:
+            i_term = p.ki * self.integral
+            u_unsat = p_term + i_term + d_term + feedforward
         else:
             self.integral = next_integral
 
-        u = max(-output_limit, min(output_limit, u_unsat))
+        u = max(lo_lim, min(hi_lim, u_unsat))
 
         if abs(u) < deadband_rc:
             u = 0.0
         elif min_effective_rc > 0.0 and 0.0 < abs(u) < min_effective_rc and abs(eff_err) > 0.0:
             u = min_effective_rc if u > 0 else -min_effective_rc
+            u = max(lo_lim, min(hi_lim, u))
 
         terms = {
             "p": p_term,

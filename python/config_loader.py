@@ -161,3 +161,28 @@ def update_yaml_scalar(config_path: str | Path, section: str, key: str, new_valu
         raise KeyError(f"無法在 {path} 找到 {section}.{key}")
 
     path.write_text("".join(lines), encoding="utf-8")
+
+
+def update_yaml_nested(config_path: str | Path, keys: list[str], new_value: Any) -> None:
+    """Update one nested scalar (e.g. ["tello_model", "x", "gain"]) while preserving comments and formatting."""
+    path = Path(config_path)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    stack: list[tuple[int, str]] = []
+    for i, line in enumerate(lines):
+        body = line.split("#", 1)[0].rstrip()
+        if not body.strip() or ":" not in body or body.lstrip().startswith("- "):
+            continue
+        indent = len(body) - len(body.lstrip())
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        stack.append((indent, body.split(":", 1)[0].strip()))
+        if [k for _, k in stack] == list(keys):
+            val = yaml.safe_dump(new_value, default_flow_style=True).replace("...", "").strip()
+            text = f"{' ' * indent}{keys[-1]}: {val}"
+            comment = line[line.index("#"):].rstrip("\r\n") if "#" in line else ""
+            if comment:
+                text = text.ljust(line.index("#") - 1) + " " + comment
+            lines[i] = text + "\n"
+            path.write_text("".join(lines), encoding="utf-8")
+            return
+    raise KeyError(f"無法在 {path} 找到 {'.'.join(keys)}")

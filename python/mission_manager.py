@@ -5,6 +5,7 @@ import math
 from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
+from path_controller import AxisModel, PredictivePathController, design_gains
 from pid_controller import BiquadCompensator, PIDFController, PIDFParams
 from track_extractor import SceneReference, normalize_mode
 
@@ -45,13 +46,24 @@ class MissionManager:
         self.ff_rc = float(tcfg.get("tangent_feedforward_rc", 8.0))
         self.ff_x_rc = float(tcfg.get("tangent_feedforward_x_rc", self.ff_rc))
         self.ff_z_rc = float(tcfg.get("tangent_feedforward_z_rc", self.ff_rc))
+        self.ff_z_up_rc = float(tcfg.get("tangent_feedforward_z_up_rc", self.ff_z_rc))
+        self.ff_z_down_rc = float(tcfg.get("tangent_feedforward_z_down_rc", self.ff_z_rc))
         self.ff_lead_x_s = float(tcfg.get("ff_lead_x_s", 0.0))
         self.ff_lead_z_s = float(tcfg.get("ff_lead_z_s", 0.0))
         self.ff_lead_tau_s = float(tcfg.get("ff_lead_tau_s", 0.15))
-        self.error_slowdown_cm = float(tcfg.get("error_slowdown_cm", 8.0))
+        self.error_slowdown_cm = float(tcfg.get("error_slowdown_cm", 24.0))
+        self.error_slowdown_floor = float(tcfg.get("error_slowdown_floor", 0.55))
         self.corner_slowdown = float(tcfg.get("corner_slowdown", 0.6))
         self.corner_lookahead_cm = float(tcfg.get("corner_lookahead_cm", 24.0))
         self.corner_brake_gain = float(tcfg.get("corner_brake_gain", 0.0))
+        # Closed-loop velocity governors (eliminate uncontrolled descent VRS drop AND top-left overshoot!)
+        self.max_descent_cm_s = float(tcfg.get("max_descent_cm_s", 26.0))
+        self.descent_brake_gain = float(tcfg.get("descent_brake_gain", 2.8))
+        self.emergency_up_rc = int(tcfg.get("emergency_up_rc", 85))
+        self.max_vx_cm_s = float(tcfg.get("max_vx_cm_s", 54.0))
+        self.vx_brake_gain = float(tcfg.get("vx_brake_gain", 0.55))
+        self.launch_boost_rc_x = float(tcfg.get("launch_boost_rc_x", 24.0))
+        self.launch_boost_window_s = float(tcfg.get("launch_boost_window_s", 1.2))
         self.finish_brake_cm = float(tcfg.get("finish_brake_cm", 24.0))
         self.finish_tol_cm = float(tcfg.get("finish_tolerance_cm", 16.0))
         self.laps = float(tcfg.get("laps", 1.0))
@@ -80,12 +92,30 @@ class MissionManager:
         self.depth_deadband = float(dhcfg.get("deadband_ratio", 0.08))
         self.depth_max_rc = float(dhcfg.get("max_rc", 10.0))
         self.depth_ema_alpha = float(dhcfg.get("width_ema_alpha", 0.12))
+        self.depth_ref_n = max(3, int(dhcfg.get("ref_samples", 20)))
+        wgcfg = ccfg.get("wall_guard", {})
+        self.wall_guard_enabled = bool(wgcfg.get("enabled", True))
+        self.wall_min_gap_cm = float(wgcfg.get("min_gap_cm", 24.0))
+        self.wall_kp = float(wgcfg.get("kp", 0.9))
+        self.wall_lead_s = float(wgcfg.get("lead_s", 0.8))
+        self.wall_max_rc = float(wgcfg.get("max_rc", 16.0))
+        self.wall_max_push_cm = float(wgcfg.get("max_retreat_cm", 90.0))
+        roll = cfg.get("tello_model", {}).get("x", {})  # pitch answers like roll
+        self.wall_gain, self.wall_deadzone_rc = float(roll.get("gain", 1.85)), float(roll.get("deadzone_rc", 3.7))
+
+        fcfg = ccfg.get("failsafe", {})  # never fly blind: land on the spot instead
+        self.blind_land_s = float(fcfg.get("blind_land_s", 5.0))
+        self.no_response_land_s = float(fcfg.get("no_response_land_s", 1.5))
 
         lcfg = ccfg["landing_align"]
         self.align_kp_scale = float(lcfg.get("kp_scale", 0.8))
         self.align_tol_cm = float(lcfg.get("tolerance_cm", 10.0))
         self.align_hold_s = float(lcfg.get("hold_time_s", 0.8))
         self.max_align_s = float(lcfg.get("max_align_time_s", 5.0))
+        # Theme 2 lands on a narrow platform (predictive tracker): sideways error, sideways speed and time allowed for it
+        self.platform_tol_x_cm = float(lcfg.get("platform_tolerance_x_cm", 5.0))
+        self.platform_speed_cm_s = float(lcfg.get("platform_max_speed_cm_s", 8.0))
+        self.platform_max_align_s = float(lcfg.get("platform_max_align_time_s", 4.0))
 
         dcfg = cfg["drone"]
         self.takeoff_hover_s = float(dcfg.get("takeoff_hover_s", 2.5))
@@ -96,8 +126,14 @@ class MissionManager:
         self._base_ff_rc = self.ff_rc
         self._base_ff_x_rc = self.ff_x_rc
         self._base_ff_z_rc = self.ff_z_rc
+        self._base_ff_z_up_rc = self.ff_z_up_rc
+        self._base_ff_z_down_rc = self.ff_z_down_rc
         self._base_max_x = float(self.rc_limits["max_x"])
         self._base_max_z = float(self.rc_limits["max_z"])
+        self._base_max_z_up = float(self.rc_limits.get("max_z_up", self.rc_limits["max_z"]))
+        self._base_max_z_down = float(self.rc_limits.get("max_z_down", self.rc_limits["max_z"]))
+        self._base_max_vx = self.max_vx_cm_s
+        self._base_max_descent = self.max_descent_cm_s
         self.speed_scale = 1.0
 
         self.phase = MissionPhase.WAIT_START
@@ -109,8 +145,10 @@ class MissionManager:
         self.depth_ref_samples: List[float] = []
         self.depth_ref_w_px: Optional[float] = self.depth_ref_manual if self.depth_ref_manual > 0 else None
         self.depth_w_ema: Optional[float] = None
+        self._reset_wall_guard()
         self.last_laser_seen_age_s = 999.0
         self.last_laser_px: Optional[Tuple[float, float]] = None
+        self._laser_hold_cm: Optional[Tuple[float, float]] = None  # predictive tracker: place to hold while no spot is seen
         self.laser_lost_hover_s = float(cfg["vision_laser"].get("lost_hover_s", 0.6))
         self._ff_x_filt = 0.0
         self._ff_z_filt = 0.0
@@ -118,12 +156,60 @@ class MissionManager:
         self._ff_prev_z = 0.0
         self._ff_init = False
         self._prev_drone_x_cm: Optional[float] = None
+        self._prev_drone_y_cm: Optional[float] = None
         self._vx_est_cm_s = 0.0
+        self._vz_est_cm_s = 0.0  # image Y-down cm/s (>0 = descending DOWN, <0 = climbing UP)
+        self._tracking_entry_snapped = False
+        self._last_rc_a = 0
 
         self.waypoints_px = ref.waypoints_px
         self.num_wp = len(self.waypoints_px)
         self._corner_span = 8
         self._cos_wp = self._precompute_macro_curvature(self._corner_span)
+
+        # Predictive tracker (identified Tello model); "legacy" keeps the 2026-12-22 lookahead-PIDF law untouched
+        self.pc: Optional[PredictivePathController] = None
+        self._clock_s = 0.0
+        self._merge_s = 0.0
+        self._unseen_s = 0.0
+        self.guard_events = 0
+        if str(ccfg.get("path_tracker", "legacy")).lower() == "predictive":
+            self._init_predictive(cfg)
+
+    # ------------------------------------------------------------------------------------------------------------------
+    # Predictive tracker
+    # ------------------------------------------------------------------------------------------------------------------
+    @property
+    def predictive(self) -> bool:
+        return self.pc is not None
+
+    def _init_predictive(self, cfg: Dict[str, Any]) -> None:
+        pcfg = dict(cfg["controller"]["predictive"])
+        if not self.ref.closed_loop:  # race speeds of Theme 2, unless a slower preset or own speeds were chosen
+            pcfg.update(pcfg.get("theme2_fast") or {})
+        model = cfg["tello_model"]
+        mx, mz = AxisModel.from_dict(model["x"]), AxisModel.from_dict(model["z"])
+        if bool(cfg["project"].get("dry_run", False)) and str(cfg["project"].get("sim_plant", "real_tello")) == "lab1":
+            # Lab 1 simulator plant: use its own transfer functions and pole-placement gains
+            lab = cfg["lab1_lab3_reference"]
+            k = float(lab.get("sim_rc_to_vel_cm_s", 1.4))
+            gx, gz = lab["Gx_den"], lab["Gz_den"]
+            wx, wz = math.sqrt(float(gx[2])), math.sqrt(float(gz[2]))
+            mx = AxisModel(k, 0.0, wx, float(gx[1]) / (2 * wx), 0.03, 0.0, 2.0, 0.8)
+            mz = AxisModel(k, 0.0, wz, float(gz[1]) / (2 * wz), 0.03, 0.0, 2.0, 0.8)
+            for key, m, bw in (("x", mx, 1.3), ("z", mz, 1.8)):
+                g = design_gains(m, bw, 0.2)
+                pcfg[key] = {"kp": g.kp, "ki": g.ki, "kd": g.kd, "ka": g.ka}
+        lim = pcfg.get("rc_limits", {})
+        self.rc_limits = dict(self.rc_limits)
+        for key in ("max_x", "max_z_up", "max_z_down"):
+            if key in lim:
+                self.rc_limits[key] = int(lim[key])
+        self.rc_limits["max_z"] = self.rc_limits["max_z_up"]
+        self.pc = PredictivePathController(self.waypoints_px * self.px2cm, self.ref.closed_loop, mx, mz, pcfg)
+        self._guard_margin_cm_s = float(pcfg.get("guard_margin_cm_s", 8.0))
+        self.emergency_up_rc = max(self.emergency_up_rc, int(pcfg.get("emergency_up_rc", 100)))
+        self.max_descent_cm_s = self.pc.lim.vz_down + self._guard_margin_cm_s
 
     def start_mission(self) -> None:
         if self.takeoff_hover_s <= 0.0:
@@ -138,6 +224,7 @@ class MissionManager:
         self.depth_ref_samples = []
         self.depth_ref_w_px = self.depth_ref_manual if self.depth_ref_manual > 0 else None
         self.depth_w_ema = None
+        self._reset_wall_guard()
         self.pid_track_x.reset()
         self.pid_track_z.reset()
         self.pid_laser_x.reset()
@@ -149,7 +236,18 @@ class MissionManager:
         self._ff_prev_z = 0.0
         self._ff_init = False
         self._prev_drone_x_cm = None
+        self._prev_drone_y_cm = None
         self._vx_est_cm_s = 0.0
+        self._vz_est_cm_s = 0.0
+        self._tracking_entry_snapped = False
+        self._last_rc_a = 0
+        self._merge_s = 0.0
+        self._unseen_s = 0.0
+        self.guard_events = 0
+        if self.pc is not None:
+            self.pc.reset()
+            if self.phase == MissionPhase.TRACKING:
+                self.phase = MissionPhase.GO_TO_START  # launch and merge are always part of the entry phase
 
     def force_next_phase(self) -> None:
         """Manual operator override (e.g., Spacebar) to advance phase."""
@@ -188,28 +286,52 @@ class MissionManager:
     def set_speed_scale(self, scale: float) -> Tuple[float, float, int, int]:
         """Scale feedforward and max RC limits relative to startup config (for pre-flight HUD tuning)."""
         self.speed_scale = round(max(0.40, min(1.30, float(scale))), 2)
+        if self.pc is not None:
+            self.pc.set_speed_scale(self.speed_scale)
+            self.max_descent_cm_s = self.pc.lim.vz_down + self._guard_margin_cm_s
+            return self.pc.lim.vx, self.pc.lim.vz_up, int(self.rc_limits["max_x"]), int(self.rc_limits["max_z_up"])
         self.ff_rc = round(self._base_ff_rc * self.speed_scale, 2)
         self.ff_x_rc = round(self._base_ff_x_rc * self.speed_scale, 2)
         self.ff_z_rc = round(self._base_ff_z_rc * self.speed_scale, 2)
+        self.ff_z_up_rc = round(self._base_ff_z_up_rc * self.speed_scale, 2)
+        # Hard-cap downward descent feedforward & RC limit to avoid Tello vortex-ring freefall (<= -28 cliff)
+        down_cap_ff = max(23.0, self._base_ff_z_down_rc)
+        self.ff_z_down_rc = round(min(down_cap_ff, self._base_ff_z_down_rc * self.speed_scale), 2)
         new_max_x = int(max(15, min(100, round(self._base_max_x * self.speed_scale))))
         new_max_z = int(max(15, min(100, round(self._base_max_z * self.speed_scale))))
+        new_max_z_up = int(max(15, min(100, round(self._base_max_z_up * self.speed_scale))))
+        down_cap_rc = max(26, int(round(self._base_max_z_down)))
+        new_max_z_down = int(max(14, min(down_cap_rc, round(self._base_max_z_down * self.speed_scale))))
+        self.max_vx_cm_s = round(max(25.0, min(68.0, self._base_max_vx * self.speed_scale)), 1)
+        self.max_descent_cm_s = round(max(15.0, min(28.0, self._base_max_descent * self.speed_scale)), 1)
         self.rc_limits["max_x"] = new_max_x
         self.rc_limits["max_z"] = new_max_z
+        self.rc_limits["max_z_up"] = new_max_z_up
+        self.rc_limits["max_z_down"] = new_max_z_down
         # Sync back into cfg so run_dir/config.yaml records the exact effective flight settings
         self.cfg["vision_track"]["tangent_feedforward_rc"] = self.ff_rc
         self.cfg["vision_track"]["tangent_feedforward_x_rc"] = self.ff_x_rc
         self.cfg["vision_track"]["tangent_feedforward_z_rc"] = self.ff_z_rc
+        self.cfg["vision_track"]["tangent_feedforward_z_up_rc"] = self.ff_z_up_rc
+        self.cfg["vision_track"]["tangent_feedforward_z_down_rc"] = self.ff_z_down_rc
+        self.cfg["vision_track"]["max_vx_cm_s"] = self.max_vx_cm_s
+        self.cfg["vision_track"]["max_descent_cm_s"] = self.max_descent_cm_s
         self.cfg["drone"]["rc_limits"]["max_x"] = new_max_x
         self.cfg["drone"]["rc_limits"]["max_z"] = new_max_z
-        return self.ff_x_rc, self.ff_z_rc, new_max_x, new_max_z
+        self.cfg["drone"]["rc_limits"]["max_z_up"] = new_max_z_up
+        self.cfg["drone"]["rc_limits"]["max_z_down"] = new_max_z_down
+        return self.ff_x_rc, self.ff_z_up_rc, new_max_x, new_max_z_up
 
     def _update_depth_observation(self, raw_wh_px: Optional[Tuple[float, float]], collect_ref: bool) -> None:
-        """Update smoothed drone bbox width and optionally collect takeoff-plane reference samples."""
+        """Update smoothed drone bbox width and lock takeoff-plane reference using physical Tello size guard."""
         if raw_wh_px is None:
             return
         w, h = float(raw_wh_px[0]), float(raw_wh_px[1])
-        # Reject abnormal/corrupted aspect ratios (e.g., transient shadow tail)
-        if not (12.0 <= w <= 120.0 and h <= max(20.0, 1.35 * w)):
+        # Physical Tello width is ~17.5 cm (props included); reject noise fragments (e.g. 16px) & merged shadows
+        expected_w = 17.5 / max(0.10, self.px2cm)
+        w_min = max(22.0, expected_w * 0.62)
+        w_max = min(140.0, expected_w * 2.20)
+        if not (w_min <= w <= w_max and h <= max(20.0, 1.35 * w)):
             return
         if self.depth_w_ema is None:
             self.depth_w_ema = w
@@ -219,10 +341,49 @@ class MissionManager:
             self.depth_ref_samples.append(w)
 
     def _lock_depth_ref_if_ready(self) -> None:
-        if self.depth_ref_w_px is None and len(self.depth_ref_samples) >= 5:
+        if self.depth_ref_w_px is None and len(self.depth_ref_samples) >= self.depth_ref_n:
             self.depth_ref_w_px = float(np.median(self.depth_ref_samples))
 
+    def _reset_wall_guard(self) -> None:
+        self.wall_gap_cm: Optional[float] = None      # drone to its own shadow on the wall [cm], None = no shadow in range
+        self.wall_closest_cm: Optional[float] = None  # smallest gap of this flight
+        self.wall_push_cm = 0.0                       # commanded retreat of this flight [cm]
+        self._wall_w0: Optional[float] = None
+        self._wall_rate = self._wall_age_s = self._dt = 0.0
+
+    def _update_wall_gap(self, gap_px: Optional[float], measured: bool, dt: float) -> None:
+        """Remember the last shadow measurement for a short while and estimate how fast the wall comes closer."""
+        self._wall_age_s = 0.0 if measured else self._wall_age_s + dt
+        if not measured:
+            if self._wall_age_s > 0.4:
+                self.wall_gap_cm, self._wall_rate = None, 0.0
+            return
+        if gap_px is None:
+            self.wall_gap_cm, self._wall_rate = None, 0.0
+            return
+        gap = float(gap_px) * self.px2cm
+        if self.wall_gap_cm is not None:
+            rate = max(-40.0, min(40.0, (gap - self.wall_gap_cm) / max(dt, 1e-3)))
+            self._wall_rate += min(1.0, dt / 0.4) * (rate - self._wall_rate)
+        self.wall_gap_cm = gap
+        self.wall_closest_cm = gap if self.wall_closest_cm is None else min(self.wall_closest_cm, gap)
+
     def _compute_depth_u_y(self) -> float:
+        """Pitch RC (positive = toward the wall): keep the take-off plane, but never let the drone reach the wall."""
+        u_y = self._depth_hold_rc()
+        if not self.wall_guard_enabled or self.wall_gap_cm is None:
+            return u_y
+        if self.wall_push_cm > self.wall_max_push_cm and (self.depth_w_ema or 0.0) > 1.12 * (self._wall_w0 or 1e9):
+            return u_y  # retreated a lot and really nearer to the camera, but the shadow stayed: it is not a wall shadow
+        u_y = min(u_y, 0.0)  # a visible shadow means that the wall is near, whatever the apparent width says
+        short = self.wall_min_gap_cm - self.wall_gap_cm - self.wall_lead_s * min(0.0, self._wall_rate)
+        if short > 0.0:
+            self._wall_w0 = self._wall_w0 or self.depth_w_ema  # apparent width when the retreat began
+            u_y = min(u_y, max(-self.wall_max_rc, -(self.wall_deadzone_rc + self.wall_kp * short)))
+            self.wall_push_cm += self.wall_gain * max(0.0, -u_y - self.wall_deadzone_rc) * self._dt
+        return u_y
+
+    def _depth_hold_rc(self) -> float:
         """Compute gentle pitch RC correction from apparent bbox width ratio (positive = move toward wall)."""
         if not self.depth_enabled or self.depth_ref_w_px is None or self.depth_w_ema is None:
             return 0.0
@@ -232,12 +393,86 @@ class MissionManager:
         eff_err = math.copysign(abs(err_ratio) - self.depth_deadband, err_ratio)
         return max(-self.depth_max_rc, min(self.depth_max_rc, self.depth_kp * eff_err))
 
-    def _map_xz_to_rc(self, u_x: float, u_z: float, u_y: float = 0.0) -> Tuple[int, int, int, int]:
+    def _z_output_bounds(self, scale: float = 1.0) -> Tuple[float, float]:
+        """Return (min_u_z, max_u_z) in image-Y-down coordinates matching asymmetric up/down throttle limits."""
+        max_up = float(self.rc_limits.get("max_z_up", self.rc_limits["max_z"])) * scale
+        max_dn = float(self.rc_limits.get("max_z_down", self.rc_limits["max_z"])) * scale
+        if int(self.axis_map["z_sign"]) < 0:
+            return -max_up, max_dn
+        return -max_dn, max_up
+
+    def _apply_fall_arrest_guard(
+        self, u_z: float, err_z_cm: float, slip_cm_s: float = 0.0, ref_down_cm_s: float = 0.0, slip_lead_cm_s: float = 0.0
+    ) -> Tuple[float, bool]:
+        """Closed-loop vertical velocity governor & VRS fall-arrest brake.
+
+        Directly monitors measured downward speed (self._vz_est_cm_s > 0 in image Y-down coords)
+        because lookahead err_z stays constant along vertical descents, blinding standard PID Kd.
+
+        The predictive tracker additionally supplies
+          slip_cm_s     : descent speed that the RC commands in flight do not explain (thrust loss / estimator slip),
+          ref_down_cm_s : descent speed currently requested by the reference trajectory,
+          slip_lead_cm_s: expected growth of the slip until the reaction takes effect.
+        A slip is recognised within ~0.1 s regardless of the cruise descent speed. All default to 0 (legacy behaviour).
+        Returns (protected_u_z, emergency_active).
+        """
+        z_sign = int(self.axis_map["z_sign"])
+        c_cmd = u_z * z_sign  # + = Tello UP, - = Tello DOWN
+        vz_down = self._vz_est_cm_s  # + = falling/descending DOWN (cm/s)
+        emergency = False
+
+        if vz_down > 0.0 and self.max_descent_cm_s > 1.0:
+            soft_v = self.max_descent_cm_s * 0.65
+            if self.pc is not None:  # the taper starts just above the planned descent speed instead of fighting it
+                soft_v = max(soft_v, self.pc.lim.vz_down + 0.35 * self._guard_margin_cm_s)
+            if vz_down >= self.max_descent_cm_s:
+                # Never command downward throttle once descending at/above target rate; actively brake upward!
+                excess = vz_down - self.max_descent_cm_s
+                brake_up = self.descent_brake_gain * excess
+                if c_cmd < brake_up:
+                    c_cmd = brake_up
+                if vz_down >= self.max_descent_cm_s + 5.0:
+                    emergency = True
+            elif vz_down > soft_v and c_cmd < 0.0:
+                # Smoothly taper downward throttle from 100% -> 0% between soft_v and max_descent_cm_s
+                frac = max(0.0, (self.max_descent_cm_s - vz_down) / max(1.0, self.max_descent_cm_s - soft_v))
+                c_cmd *= frac
+
+        # Unexplained sink: cancel it directly (velocity bias / gain + dead-zone) before height is lost. Not as long as the
+        # drone stays above the line for another 0.45 s: there a stronger motor than expected would look the same, and
+        # full thrust after every descent would carry the drone up to the ceiling.
+        if self.pc is not None and slip_cm_s > self.pc.fall_limit and err_z_cm < 0.45 * vz_down:
+            m = self.pc.mz
+            if vz_down > 8.0:  # falling: brake with the size the fall will have when the thrust takes effect
+                w_up = 1.25 * (slip_cm_s + slip_lead_cm_s) + 0.8 * max(0.0, vz_down - ref_down_cm_s)
+            else:  # caught: go on replacing the missing thrust, otherwise the drone drops again
+                w_up = slip_cm_s + vz_down - ref_down_cm_s
+            need = min(float(self.emergency_up_rc), w_up / m.gain + m.deadzone_rc)
+            if need > c_cmd:
+                emergency = True
+                c_cmd = need
+
+        # If drone already fell > 8 cm BELOW target while still sinking, unlock full emergency climb authority
+        vz_excess = vz_down - max(0.0, ref_down_cm_s)
+        if err_z_cm < -8.0 and vz_excess > 8.0:
+            emergency = True
+            boost_up = min(float(self.emergency_up_rc), max(c_cmd, 2.2 * abs(err_z_cm) + 1.8 * vz_excess))
+            c_cmd = max(c_cmd, boost_up)
+
+        return c_cmd * z_sign, emergency
+
+    def _map_xz_to_rc(
+        self, u_x: float, u_z: float, u_y: float = 0.0, emergency_up: bool = False
+    ) -> Tuple[int, int, int, int]:
         """Map controller outputs (u_x right, u_z down, u_y forward toward wall) to Tello (a, b, c, d)."""
         max_x = float(self.rc_limits["max_x"])
-        max_z = float(self.rc_limits["max_z"])
+        max_z_up = float(self.emergency_up_rc) if emergency_up else float(
+            self.rc_limits.get("max_z_up", self.rc_limits["max_z"])
+        )
+        max_z_down = float(self.rc_limits.get("max_z_down", self.rc_limits["max_z"]))
         u_x_cmd = max(-max_x, min(max_x, u_x)) * int(self.axis_map["x_sign"])
-        u_z_cmd = max(-max_z, min(max_z, u_z)) * int(self.axis_map["z_sign"])
+        # After multiplying by z_sign, +u_z_cmd = Tello UP (+c), -u_z_cmd = Tello DOWN (-c)
+        u_z_cmd = max(-max_z_down, min(max_z_up, u_z * int(self.axis_map["z_sign"])))
         u_y_cmd = u_y * int(self.axis_map.get("y_sign", 1))
 
         hold_pitch = float(self.axis_map.get("hold_pitch", 0))
@@ -405,9 +640,19 @@ class MissionManager:
         drone_px: Optional[Tuple[float, float]],
         laser_px: Optional[Tuple[float, float]],
         raw_wh_px: Optional[Tuple[float, float]] = None,
+        t_now: Optional[float] = None,
+        raw_px: Optional[Tuple[float, float]] = None,
+        wall_gap_px: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Advance state machine by dt and compute RC commands + telemetry."""
+        """Advance state machine by dt and compute RC commands + telemetry.
+
+        t_now  : capture time of this camera frame [s] (defaults to an internal clock advanced by dt)
+        raw_px : unsmoothed centroid of this frame, None while coasting (predictive tracker does its own filtering)
+        wall_gap_px : rows between the drone and its shadow on the wall, None = no shadow near the drone (wall far away)
+        """
         self.phase_elapsed_s += dt
+        self._dt = float(dt)
+        self._clock_s = float(t_now) if t_now is not None else self._clock_s + float(dt)
         rc = (0, 0, 0, 0)
         target_px: Optional[Tuple[float, float]] = None
         nearest_px: Optional[Tuple[float, float]] = None
@@ -422,7 +667,21 @@ class MissionManager:
         else:
             self.last_laser_seen_age_s += dt
 
+        fresh_px = raw_px if t_now is not None else drone_px
+        if self.phase not in (MissionPhase.WAIT_START, MissionPhase.LANDED):
+            self._unseen_s = 0.0 if fresh_px is not None else self._unseen_s + float(dt)
+            no_response = self.pc is not None and self.pc.unresponsive_s(self._clock_s) > self.no_response_land_s > 0.0
+            if self._unseen_s > self.blind_land_s > 0.0:
+                print(f"[Safety] 已 {self._unseen_s:.0f} 秒看不到飛機，就地自動降落。")
+                should_land = True
+            elif no_response:
+                print("[Safety] 指令送出後，畫面中鎖定的目標一直沒有動 (鎖錯目標或 Wi-Fi 不通)，就地自動降落。")
+                should_land = True
+            if should_land:
+                self.phase = MissionPhase.LANDED
+
         if self.phase == MissionPhase.WAIT_START or self.phase == MissionPhase.LANDED:
+            self._last_rc_a = 0
             return {
                 "phase": self.phase,
                 "rc": (0, 0, 0, 0),
@@ -431,23 +690,33 @@ class MissionManager:
                 "err_x_cm": 0.0,
                 "err_z_cm": 0.0,
                 "err_radial_cm": 0.0,
-                "should_land": False,
+                "should_land": should_land,
+                "failsafe": should_land,
                 "depth_w_px": self.depth_w_ema,
                 "depth_ref_w_px": self.depth_ref_w_px,
                 "speed_scale": self.speed_scale,
                 "ff_x_rc": self.ff_x_rc,
-                "ff_z_rc": self.ff_z_rc,
+                "ff_z_rc": self.ff_z_up_rc,
+                "ff_z_up_rc": self.ff_z_up_rc,
+                "ff_z_down_rc": self.ff_z_down_rc,
                 "max_x_rc": int(self.rc_limits["max_x"]),
-                "max_z_rc": int(self.rc_limits["max_z"]),
+                "max_z_rc": int(self.rc_limits.get("max_z_up", self.rc_limits["max_z"])),
+                "max_z_up_rc": int(self.rc_limits.get("max_z_up", self.rc_limits["max_z"])),
+                "max_z_down_rc": int(self.rc_limits.get("max_z_down", self.rc_limits["max_z"])),
             }
 
-        # Track smoothed horizontal velocity (cm/s) for proactive corner braking
+        # Track smoothed horizontal & vertical velocities (cm/s) for velocity governors & fall-arrest
         if drone_px is not None:
             cur_x_cm = float(drone_px[0]) * self.px2cm
-            if self._prev_drone_x_cm is not None:
-                raw_vx = (cur_x_cm - self._prev_drone_x_cm) / max(float(dt), 1e-3)
-                self._vx_est_cm_s = 0.65 * self._vx_est_cm_s + 0.35 * raw_vx
+            cur_y_cm = float(drone_px[1]) * self.px2cm
+            if self._prev_drone_x_cm is not None and self._prev_drone_y_cm is not None:
+                dt_v = max(float(dt), 1e-3)
+                raw_vx = max(-250.0, min(250.0, (cur_x_cm - self._prev_drone_x_cm) / dt_v))
+                raw_vy = max(-250.0, min(250.0, (cur_y_cm - self._prev_drone_y_cm) / dt_v))
+                self._vx_est_cm_s = 0.62 * self._vx_est_cm_s + 0.38 * raw_vx
+                self._vz_est_cm_s = 0.58 * self._vz_est_cm_s + 0.42 * raw_vy
             self._prev_drone_x_cm = cur_x_cm
+            self._prev_drone_y_cm = cur_y_cm
 
         # Collect depth reference samples immediately once airborne until locked (no wasted hover delay)
         collect_ref = self.depth_ref_w_px is None and self.phase in (
@@ -456,8 +725,12 @@ class MissionManager:
             MissionPhase.TRACKING,
         )
         self._update_depth_observation(raw_wh_px, collect_ref=collect_ref)
-        if self.depth_ref_w_px is None and len(self.depth_ref_samples) >= 5:
+        if self.depth_ref_w_px is None and len(self.depth_ref_samples) >= self.depth_ref_n:
             self._lock_depth_ref_if_ready()
+        self._update_wall_gap(wall_gap_px, raw_px is not None, dt)
+
+        if self.pc is not None:
+            return self._step_predictive(dt, drone_px, fresh_px)
 
         # Use fall-through transitions (TAKEOFF_HOVER -> GO_TO_START -> TRACKING) for zero-frame latency
         if self.phase == MissionPhase.TAKEOFF_HOVER:
@@ -500,14 +773,23 @@ class MissionManager:
                         min_effective_rc=float(self.rc_limits["min_effective_rc"]),
                     )
                     u_x = self.x_damper.step(u_x, dt)
+                    z_lo, z_hi = self._z_output_bounds(self.goto_start_kp_scale)
                     u_z, _ = self.pid_track_z.update(
                         err_z_cm,
                         dt,
-                        float(self.rc_limits["max_z"]) * self.goto_start_kp_scale,
+                        max(abs(z_lo), abs(z_hi)),
                         deadband_rc=float(self.rc_limits["deadband_rc"]),
                         min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                        output_min=z_lo,
+                        output_max=z_hi,
                     )
-                    rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
+                    # Prevent vertical climb overshoot during GO_TO_START (if rising > 32 cm/s, ease off climb)
+                    z_sign_g = int(self.axis_map["z_sign"])
+                    if (-self._vz_est_cm_s) > 32.0 and (u_z * z_sign_g) > 0.0:
+                        excess_up = (-self._vz_est_cm_s) - 32.0
+                        u_z = max(0.0, (u_z * z_sign_g) - 1.2 * excess_up) * z_sign_g
+                    u_z, emg_up = self._apply_fall_arrest_guard(u_z, err_z_cm)
+                    rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y(), emergency_up=emg_up)
 
             if (
                 ready_to_track
@@ -519,6 +801,7 @@ class MissionManager:
                 self.phase_elapsed_s = 0.0
                 self.wp_idx = 0
                 self.progress_steps = 0
+                self._tracking_entry_snapped = False
                 self.pid_track_x.reset()
                 self.pid_track_z.reset()
                 self.x_damper.reset()
@@ -527,6 +810,18 @@ class MissionManager:
             if drone_px is None:
                 rc = (0, 0, 0, 0)
             else:
+                # On first tracking frame, snap wp_idx to nearest start-zone waypoint (prevents frame-2 Kd spike!)
+                if not self._tracking_entry_snapped:
+                    snap_hi = min(self.num_wp, max(8, min(16, self.num_wp // 8)))
+                    d0 = np.array(drone_px, dtype=np.float64)
+                    dists0 = np.linalg.norm(self.waypoints_px[:snap_hi] - d0, axis=1)
+                    self.wp_idx = int(np.argmin(dists0))
+                    self.progress_steps = self.wp_idx
+                    self._tracking_entry_snapped = True
+                    self.pid_track_x.reset()
+                    self.pid_track_z.reset()
+                    self._ff_init = False
+
                 (
                     n_px,
                     t_px,
@@ -547,7 +842,7 @@ class MissionManager:
                 err_z_cm = (target_px[1] - drone_px[1]) * self.px2cm
 
                 # Adaptive feedforward: brake when drifting off-line, approaching 90deg corners, or entering finish
-                err_scale = max(0.15, 1.0 - err_radial_cm / max(1.0, self.error_slowdown_cm))
+                err_scale = max(self.error_slowdown_floor, 1.0 - err_radial_cm / max(1.0, self.error_slowdown_cm))
                 turn_scale = (1.0 - self.corner_slowdown) + self.corner_slowdown * cos_turn
                 finish_scale = 1.0
                 required_steps = int(round(self.laps * self.num_wp))
@@ -560,7 +855,10 @@ class MissionManager:
 
                 eff_scale = err_scale * turn_scale * finish_scale
                 ff_x_raw = float(unit_tan[0]) * self.ff_x_rc * eff_scale
-                ff_z_raw = float(unit_tan[1]) * self.ff_z_rc * eff_scale
+                # Asymmetric vertical feedforward: stronger climb vs gentle descent (prevents Tello VRS plunge)
+                z_sign = int(self.axis_map["z_sign"])
+                ff_z_mag = self.ff_z_up_rc if (float(unit_tan[1]) * z_sign > 0.0) else self.ff_z_down_rc
+                ff_z_raw = float(unit_tan[1]) * ff_z_mag * eff_scale
 
                 # Phase-lead (inverse-inertia) feedforward: cancels X/Z plant lag on curves & brakes proactively at corners
                 dt_safe = max(float(dt), 1e-3)
@@ -579,9 +877,9 @@ class MissionManager:
                 self._ff_prev_z = self._ff_z_filt
 
                 max_x_lim = float(self.rc_limits["max_x"])
-                max_z_lim = float(self.rc_limits["max_z"])
-                lead_x = max(-max_x_lim * 0.55, min(max_x_lim * 0.55, self.ff_lead_x_s * dff_x))
-                lead_z = max(-max_z_lim * 0.45, min(max_z_lim * 0.45, self.ff_lead_z_s * dff_z))
+                z_lo, z_hi = self._z_output_bounds(1.0)
+                lead_x = max(-max_x_lim * 0.50, min(max_x_lim * 0.50, self.ff_lead_x_s * dff_x))
+                lead_z = max(z_lo * 0.40, min(z_hi * 0.40, self.ff_lead_z_s * dff_z))
                 ff_x = ff_x_raw + lead_x
                 ff_z = ff_z_raw + lead_z
 
@@ -604,15 +902,37 @@ class MissionManager:
                 if self.x_damper.enabled and min_eff_rc > 0.0 and 0.0 < abs(u_x) < min_eff_rc and abs(err_x_cm) > 1.0:
                     u_x = min_eff_rc if u_x > 0 else -min_eff_rc
 
+                # Launch stiction-breakout boost: overcome real Tello ~15 RC static roll deadzone on frame 1!
+                if (
+                    self.launch_boost_rc_x > 0.0
+                    and self.phase_elapsed_s < self.launch_boost_window_s
+                    and abs(unit_tan[0]) > 0.50
+                    and abs(self._vx_est_cm_s) < 14.0
+                ):
+                    launch_sign = 1.0 if float(unit_tan[0]) > 0.0 else -1.0
+                    if u_x * launch_sign < self.launch_boost_rc_x:
+                        u_x = launch_sign * self.launch_boost_rc_x
+
+                # Horizontal velocity governor: prevents top-arc horizontal runaway (>54 cm/s) & top-left overshoot!
+                if self.max_vx_cm_s > 1.0 and self.vx_brake_gain > 0.0:
+                    vx_soft = self.max_vx_cm_s * 0.78
+                    if abs(self._vx_est_cm_s) > vx_soft:
+                        vx_sign = 1.0 if self._vx_est_cm_s > 0.0 else -1.0
+                        excess_vx = abs(self._vx_est_cm_s) - vx_soft
+                        u_x -= vx_sign * self.vx_brake_gain * excess_vx
+
                 u_z, _ = self.pid_track_z.update(
                     err_z_cm,
                     dt,
-                    float(self.rc_limits["max_z"]),
+                    max(abs(z_lo), abs(z_hi)),
                     feedforward=ff_z,
                     deadband_rc=float(self.rc_limits["deadband_rc"]),
                     min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                    output_min=z_lo,
+                    output_max=z_hi,
                 )
-                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
+                u_z, emg_up = self._apply_fall_arrest_guard(u_z, err_z_cm)
+                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y(), emergency_up=emg_up)
 
                 # Completion check
                 if self.ref.closed_loop:
@@ -655,14 +975,18 @@ class MissionManager:
                     deadband_rc=float(self.rc_limits["deadband_rc"]),
                     min_effective_rc=float(self.rc_limits["min_effective_rc"]),
                 )
+                z_lo, z_hi = self._z_output_bounds(1.0)
                 u_z, _ = self.pid_laser_z.update(
                     err_z_cm,
                     dt,
-                    float(self.rc_limits["max_z"]),
+                    max(abs(z_lo), abs(z_hi)),
                     deadband_rc=float(self.rc_limits["deadband_rc"]),
                     min_effective_rc=float(self.rc_limits["min_effective_rc"]),
+                    output_min=z_lo,
+                    output_max=z_hi,
                 )
-                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
+                u_z, emg_up = self._apply_fall_arrest_guard(u_z, err_z_cm)
+                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y(), emergency_up=emg_up)
 
             if drone_px is not None and self.ref.zone_c_px is not None:
                 dist_c_cm = float(np.linalg.norm(np.array(drone_px) - np.array(self.ref.zone_c_px)) * self.px2cm)
@@ -688,8 +1012,16 @@ class MissionManager:
 
                 u_x, _ = self.pid_track_x.update(err_x_cm, dt, float(self.rc_limits["max_x"]) * self.align_kp_scale)
                 u_x = self.x_damper.step(u_x, dt)
-                u_z, _ = self.pid_track_z.update(err_z_cm, dt, float(self.rc_limits["max_z"]) * self.align_kp_scale)
-                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y())
+                z_lo, z_hi = self._z_output_bounds(self.align_kp_scale)
+                u_z, _ = self.pid_track_z.update(
+                    err_z_cm,
+                    dt,
+                    max(abs(z_lo), abs(z_hi)),
+                    output_min=z_lo,
+                    output_max=z_hi,
+                )
+                u_z, emg_up = self._apply_fall_arrest_guard(u_z, err_z_cm)
+                rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y(), emergency_up=emg_up)
 
                 if err_radial_cm <= self.align_tol_cm:
                     self.align_hold_accum_s += dt
@@ -703,6 +1035,7 @@ class MissionManager:
                 self.phase = MissionPhase.LANDED
                 rc = (0, 0, 0, 0)
 
+        self._last_rc_a = int(rc[0])
         return {
             "phase": self.phase,
             "rc": rc,
@@ -716,7 +1049,175 @@ class MissionManager:
             "depth_ref_w_px": self.depth_ref_w_px,
             "speed_scale": self.speed_scale,
             "ff_x_rc": self.ff_x_rc,
-            "ff_z_rc": self.ff_z_rc,
+            "ff_z_rc": self.ff_z_up_rc,
+            "ff_z_up_rc": self.ff_z_up_rc,
+            "ff_z_down_rc": self.ff_z_down_rc,
             "max_x_rc": int(self.rc_limits["max_x"]),
-            "max_z_rc": int(self.rc_limits["max_z"]),
+            "max_z_rc": int(self.rc_limits.get("max_z_up", self.rc_limits["max_z"])),
+            "max_z_up_rc": int(self.rc_limits.get("max_z_up", self.rc_limits["max_z"])),
+            "max_z_down_rc": int(self.rc_limits.get("max_z_down", self.rc_limits["max_z"])),
+        }
+
+    # ------------------------------------------------------------------------------------------------------------------
+    def mark_sent(self, t_sent: float) -> None:
+        """Tell the predictor when the last RC packet really left the PC (same clock as t_now)."""
+        if self.pc is not None:
+            self.pc.mark_sent(t_sent)
+
+    def _nearest_on_path(self, p_px: Tuple[float, float]) -> Tuple[Tuple[float, float], float]:
+        """Nearest centre-line point inside a local window; also advances wp_idx / progress_steps. Returns (px, dist_px)."""
+        n = self.num_wp
+        idx = self.wp_idx + np.arange(-3, self.search_window + 1)
+        idx = idx % n if self.ref.closed_loop else np.clip(idx, 0, n - 1)
+        a = self.waypoints_px[idx[:-1]]
+        seg = self.waypoints_px[idx[1:]] - a
+        rel = np.array(p_px, dtype=np.float64) - a
+        u = np.clip(np.sum(rel * seg, axis=1) / np.maximum(1e-9, np.sum(seg * seg, axis=1)), 0.0, 1.0)
+        diff = rel - u[:, None] * seg
+        d2 = np.sum(diff * diff, axis=1)
+        k = int(np.argmin(d2))
+        adv = k - 3 + int(round(float(u[k])))
+        if adv > 0:
+            adv = min(adv, 6)
+            self.progress_steps += adv
+            self.wp_idx = (self.wp_idx + adv) % n if self.ref.closed_loop else min(n - 1, self.wp_idx + adv)
+        q = a[k] + u[k] * seg[k]
+        return (float(q[0]), float(q[1])), float(math.sqrt(d2[k]))
+
+    def _step_predictive(
+        self, dt: float, drone_px: Optional[Tuple[float, float]], meas_px: Optional[Tuple[float, float]]
+    ) -> Dict[str, Any]:
+        """State machine of the predictive tracker (launch -> merge -> track -> laser / align -> land)."""
+        pc = self.pc
+        t = self._clock_s
+        k = self.px2cm
+        pc.observe(t, None if meas_px is None else (float(meas_px[0]) * k, float(meas_px[1]) * k))
+
+        u_x = u_z = 0.0
+        ref_down = 0.0
+        target_cm: Optional[Tuple[float, float]] = None
+        nearest_px: Optional[Tuple[float, float]] = None
+        err_radial_cm = 0.0
+        should_land = False
+        active = pc.t is not None and pc.lost_s <= 0.40
+
+        if self.phase == MissionPhase.TAKEOFF_HOVER:
+            if self.phase_elapsed_s >= self.takeoff_hover_s:
+                self._lock_depth_ref_if_ready()
+                self.phase = MissionPhase.GO_TO_START
+                self.phase_elapsed_s = 0.0
+            active = active and self.phase == MissionPhase.GO_TO_START
+
+        if active and self.phase in (MissionPhase.GO_TO_START, MissionPhase.TRACKING):
+            cmd = pc.step(t, dt)
+            u_x, u_z, target_cm = cmd.u_x, cmd.u_z, cmd.target_cm
+            if cmd.stage != "launch":
+                ref_down = pc.ref.at(pc.th, pc.ref.dr, 1)
+                self._merge_s += dt
+            if drone_px is not None:
+                nearest_px, dist_px = self._nearest_on_path(drone_px)
+                err_radial_cm = dist_px * k
+            if self.phase == MissionPhase.GO_TO_START and (cmd.stage == "track" or self._merge_s > 12.0):
+                self._lock_depth_ref_if_ready()
+                self.phase = MissionPhase.TRACKING
+                self.phase_elapsed_s = 0.0
+            if self.phase == MissionPhase.TRACKING:
+                if self.ref.closed_loop:
+                    if cmd.finished:
+                        self.phase = MissionPhase.LAND_ALIGN
+                        self.phase_elapsed_s = 0.0
+                        self.align_hold_accum_s = 0.0
+                else:
+                    b_px = self.ref.zone_b_px if self.ref.zone_b_px is not None else tuple(self.waypoints_px[-1])
+                    dist_b = float(np.hypot(pc.ox.p - b_px[0] * k, pc.oz.p - b_px[1] * k))
+                    if cmd.finished or (self.progress_steps > self.num_wp * 0.55 and dist_b <= self.zone_b_reach_cm):
+                        self.phase = MissionPhase.LASER_GUIDANCE
+                        self.phase_elapsed_s = 0.0
+                        self._laser_hold_cm = (float(b_px[0]) * k, float(b_px[1]) * k)  # wait at B until a laser spot is seen
+
+        elif active and self.phase == MissionPhase.LASER_GUIDANCE:
+            if self.last_laser_px is not None and self.last_laser_seen_age_s <= self.laser_lost_hover_s:
+                target_cm = (float(self.last_laser_px[0]) * k, float(self.last_laser_px[1]) * k)
+                self._laser_hold_cm = None
+            else:  # no spot (switched off or hidden behind the drone): stop and hold this place with the camera
+                if self._laser_hold_cm is None:
+                    self._laser_hold_cm = (pc.ox.p + 0.4 * pc.ox.vel, pc.oz.p + 0.4 * pc.oz.vel)
+                target_cm = self._laser_hold_cm
+            u_x, u_z = pc.goto_point(target_cm)
+            nearest_px = (target_cm[0] / k, target_cm[1] / k)
+            err_radial_cm = float(np.hypot(target_cm[0] - pc.ox.p, target_cm[1] - pc.oz.p))
+            if self.ref.zone_c_px is not None:
+                dist_c = float(np.hypot(pc.ox.p - self.ref.zone_c_px[0] * k, pc.oz.p - self.ref.zone_c_px[1] * k))
+                if dist_c <= self.zone_c_reach_cm and self.phase_elapsed_s > 1.0:
+                    self.phase = MissionPhase.LAND_ALIGN
+                    self.phase_elapsed_s = 0.0
+                    self.align_hold_accum_s = 0.0
+
+        elif self.phase == MissionPhase.LAND_ALIGN:
+            if self.mode == "theme2_race" and self.ref.zone_c_px is not None:
+                tgt_px = (float(self.ref.zone_c_px[0]), float(self.ref.zone_c_px[1] + self.landing_offset_y_cm / k))
+            else:
+                tgt_px = (float(self.waypoints_px[0, 0]), float(self.waypoints_px[0, 1]))
+            nearest_px = tgt_px
+            target_cm = (tgt_px[0] * k, tgt_px[1] * k)
+            if active:
+                u_x, u_z = pc.goto_point(target_cm)
+                err_radial_cm = float(np.hypot(target_cm[0] - pc.ox.p, target_cm[1] - pc.oz.p))
+            steady = active and err_radial_cm <= self.align_tol_cm
+            max_align_s = self.max_align_s
+            if self.mode == "theme2_race":  # the landing platform is narrow: be centred and still before letting go
+                steady = (steady and abs(target_cm[0] - pc.ox.p) <= self.platform_tol_x_cm
+                          and abs(pc.ox.vel) <= self.platform_speed_cm_s)
+                max_align_s = self.platform_max_align_s
+            self.align_hold_accum_s = self.align_hold_accum_s + dt if steady else 0.0
+            if self.align_hold_accum_s >= self.align_hold_s or self.phase_elapsed_s >= max_align_s:
+                should_land = True
+                self.phase = MissionPhase.LANDED
+
+        err_x_cm = target_cm[0] - pc.ox.p if target_cm is not None else 0.0
+        err_z_cm = target_cm[1] - pc.oz.p if target_cm is not None else 0.0
+        self._vx_est_cm_s = pc.ox.vel
+        self._vz_est_cm_s, slip = pc.sink_rate()
+        if should_land:
+            rc = (0, 0, 0, 0)
+        elif active and target_cm is not None:
+            u_z, emergency = self._apply_fall_arrest_guard(
+                u_z, err_z_cm if pc.stage != "launch" else 0.0, slip if pc.awake else 0.0, ref_down,
+                pc.slip_lead() if pc.awake else 0.0,
+            )
+            self.guard_events += int(emergency)
+            rc = self._map_xz_to_rc(u_x, u_z, self._compute_depth_u_y(), emergency_up=emergency)
+        else:
+            rc = (0, 0, 0, 0)  # drone not visible: hover
+        z_rc = rc[2]
+        pc.record_command(t + 0.008, rc[0] * int(self.axis_map["x_sign"]), z_rc * -int(self.axis_map["z_sign"]))
+
+        self._last_rc_a = int(rc[0])
+        lim = pc.lim
+        return {
+            "phase": self.phase,
+            "rc": rc,
+            "target_px": None if target_cm is None else (target_cm[0] / k, target_cm[1] / k),
+            "nearest_px": nearest_px,
+            "err_x_cm": err_x_cm,
+            "err_z_cm": err_z_cm,
+            "err_radial_cm": err_radial_cm,
+            "should_land": should_land,
+            "depth_w_px": self.depth_w_ema,
+            "depth_ref_w_px": self.depth_ref_w_px,
+            "speed_scale": self.speed_scale,
+            "ff_x_rc": lim.vx,
+            "ff_z_rc": lim.vz_up,
+            "ff_z_up_rc": lim.vz_up,
+            "ff_z_down_rc": lim.vz_down,
+            "max_x_rc": int(self.rc_limits["max_x"]),
+            "max_z_rc": int(self.rc_limits["max_z_up"]),
+            "max_z_up_rc": int(self.rc_limits["max_z_up"]),
+            "max_z_down_rc": int(self.rc_limits["max_z_down"]),
+            "predictive": True,
+            "stage": pc.stage,
+            "est_vx_cm_s": pc.ox.vel,
+            "est_vz_cm_s": self._vz_est_cm_s,
+            "slip_cm_s": slip,
+            "dbg": dict(pc.dbg),
         }

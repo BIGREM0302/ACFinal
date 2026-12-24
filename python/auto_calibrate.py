@@ -24,10 +24,15 @@ from config_loader import (
     update_yaml_scalar,
 )
 from track_extractor import (
+    BOARD_B,
+    BOARD_C,
     SceneReference,
     extract_scene_reference,
     generate_synthetic_wall,
     normalize_mode,
+    parts_of_board,
+    pick_board_part,
+    track_choice_score,
 )
 
 
@@ -51,48 +56,77 @@ class AutoCalibResult:
     notes: List[str] = field(default_factory=list)
 
 
-def _find_best_red_component(hsv: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
-    """Locate the main red track component using a broad lighting-tolerant seed."""
+def _find_best_red_component(
+    hsv: np.ndarray, mode: str = "theme1"
+) -> Tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]]]:
+    """Locate the main red track component while rejecting wooden floors and flat border strips."""
     fh, fw = hsv.shape[:2]
-    # Broad red seed tolerant to warm/cool indoor lighting
-    m1 = cv2.inRange(hsv, np.array([0, 52, 42], dtype=np.uint8), np.array([14, 255, 255], dtype=np.uint8))
-    m2 = cv2.inRange(hsv, np.array([160, 52, 42], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
-    seed = cv2.bitwise_or(m1, m2)
-    seed = cv2.morphologyEx(seed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-    seed = cv2.morphologyEx(seed, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(seed, connectivity=8)
-    best_lbl = -1
-    best_score = -1.0
+    eff_mode = normalize_mode(mode)
+    max_aspect = 2.4 if eff_mode == "theme1" else 3.2
     img_area = float(fh * fw)
-    for lbl in range(1, num_labels):
-        area = float(stats[lbl, cv2.CC_STAT_AREA])
-        if area < 900.0 or area > 0.45 * img_area:
-            continue
-        x = int(stats[lbl, cv2.CC_STAT_LEFT])
-        y = int(stats[lbl, cv2.CC_STAT_TOP])
-        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-        cy = float(centroids[lbl, 1])
-        # Prefer substantial wall-mounted tracks over floor edge strips
-        if cy > fh * 0.94 and bh < fh * 0.12:
-            continue
-        span_bonus = 1.0 + 0.5 * ((bw + bh) / max(1.0, float(fw + fh)))
-        score = area * span_bonus
-        if score > best_score:
-            best_score = score
-            best_lbl = lbl
 
-    if best_lbl < 0:
-        return None, None
-    comp_mask = (labels == best_lbl).astype(np.uint8) * 255
-    bbox = (
-        int(stats[best_lbl, cv2.CC_STAT_LEFT]),
-        int(stats[best_lbl, cv2.CC_STAT_TOP]),
-        int(stats[best_lbl, cv2.CC_STAT_WIDTH]),
-        int(stats[best_lbl, cv2.CC_STAT_HEIGHT]),
-    )
-    return comp_mask, bbox
+    # Try strict true-red seed first (excludes warm orange-brown wooden floor H=10..15, S=40..75!),
+    # then relax slightly only if the venue is very dim.
+    seed_tiers = [
+        (9, 165, 85, 50),
+        (10, 162, 68, 45),
+    ]
+    for h1_hi, h2_lo, s_lo, v_lo in seed_tiers:
+        m1 = cv2.inRange(hsv, np.array([0, s_lo, v_lo], dtype=np.uint8), np.array([h1_hi, 255, 255], dtype=np.uint8))
+        m2 = cv2.inRange(hsv, np.array([h2_lo, s_lo, v_lo], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
+        seed = cv2.bitwise_or(m1, m2)
+        seed = cv2.morphologyEx(seed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        seed = cv2.morphologyEx(seed, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(seed, connectivity=8)
+        best_lbl = -1
+        best_score = -1.0
+        for lbl in range(1, num_labels):
+            area = float(stats[lbl, cv2.CC_STAT_AREA])
+            if area < 900.0 or area > 0.45 * img_area:
+                continue
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            if bw < 40 or bh < 40:
+                continue
+            aspect = max(bw / max(1.0, float(bh)), bh / max(1.0, float(bw)))
+            if aspect > max_aspect:
+                # Reject flat horizontal floor strips / thin wall moldings
+                continue
+            cx = float(centroids[lbl, 0])
+            cy = float(centroids[lbl, 1])
+            # Reject floor-zone artifacts (bottom strip of image)
+            if cy > fh * 0.84 and bh < fh * 0.28:
+                continue
+            fill_ratio = area / max(1.0, float(bw * bh))
+            # Theme 1 closed loop is a hollow ring (fill_ratio ~0.15..0.55), never a solid filled block
+            if eff_mode == "theme1" and fill_ratio > 0.65:
+                continue
+
+            # Prefer true saturated red, near horizontal center, square-ish aspect
+            comp_mask_tmp = labels == lbl
+            mean_s = float(np.mean(hsv[:, :, 1][comp_mask_tmp])) / 255.0
+            center_bonus = 1.0 - 0.35 * abs(cx - fw * 0.5) / max(1.0, fw * 0.5)
+            shape_bonus = 1.0 / (0.6 + 0.4 * aspect)
+            ring_bonus = 1.25 if (eff_mode == "theme1" and 0.10 <= fill_ratio <= 0.55) else 1.0
+            score = area * (0.5 + mean_s) * center_bonus * shape_bonus * ring_bonus
+            if eff_mode == "theme2_race":  # two boards side by side: same choice as in extract_scene_reference
+                score = track_choice_score(area, (int(stats[lbl, cv2.CC_STAT_LEFT]), int(stats[lbl, cv2.CC_STAT_TOP]), bw, bh), fw)
+            if score > best_score:
+                best_score = score
+                best_lbl = lbl
+
+        if best_lbl >= 0:
+            comp_mask = (labels == best_lbl).astype(np.uint8) * 255
+            bbox = (
+                int(stats[best_lbl, cv2.CC_STAT_LEFT]),
+                int(stats[best_lbl, cv2.CC_STAT_TOP]),
+                int(stats[best_lbl, cv2.CC_STAT_WIDTH]),
+                int(stats[best_lbl, cv2.CC_STAT_HEIGHT]),
+            )
+            return comp_mask, bbox
+
+    return None, None
 
 
 def _adapt_red_hsv(hsv: np.ndarray, track_mask: np.ndarray, cfg: Dict[str, Any]) -> Tuple[List[int], List[int], List[int], List[int]]:
@@ -111,13 +145,13 @@ def _adapt_red_hsv(hsv: np.ndarray, track_mask: np.ndarray, cfg: Dict[str, Any])
     s_vals = pix[:, 1]
     v_vals = pix[:, 2]
 
-    s_min = int(max(55, min(125, round(float(np.percentile(s_vals, 10)) - 26.0))))
-    v_min = int(max(45, min(115, round(float(np.percentile(v_vals, 10)) - 26.0))))
+    s_min = int(max(78, min(130, round(float(np.percentile(s_vals, 10)) - 26.0))))
+    v_min = int(max(50, min(115, round(float(np.percentile(v_vals, 10)) - 26.0))))
 
-    low_h = h_vals[h_vals <= 25]
-    high_h = h_vals[h_vals >= 150]
-    h1_max = int(max(8, min(14, round(float(np.percentile(low_h, 95)) + 3.0)))) if len(low_h) > 30 else 10
-    h2_min = int(max(162, min(172, round(float(np.percentile(high_h, 5)) - 3.0)))) if len(high_h) > 30 else 165
+    low_h = h_vals[h_vals <= 20]
+    high_h = h_vals[h_vals >= 155]
+    h1_max = int(max(8, min(10, round(float(np.percentile(low_h, 95)) + 2.0)))) if len(low_h) > 30 else 9
+    h2_min = int(max(164, min(172, round(float(np.percentile(high_h, 5)) - 2.0)))) if len(high_h) > 30 else 166
 
     # Anti-bleed guard: if chosen s_min grabs too much background wall, tighten s_min
     fh, fw = hsv.shape[:2]
@@ -132,7 +166,9 @@ def _adapt_red_hsv(hsv: np.ndarray, track_mask: np.ndarray, cfg: Dict[str, Any])
     return [0, s_min, v_min], [h1_max, 255, 255], [h2_min, s_min, v_min], [179, 255, 255]
 
 
-def _adapt_blue_hsv(hsv: np.ndarray, cfg: Dict[str, Any]) -> Tuple[Optional[List[int]], Optional[List[int]], List[Tuple[int, int, int, int]]]:
+def _adapt_blue_hsv(
+    hsv: np.ndarray, cfg: Dict[str, Any], red_bbox: Optional[Tuple[int, int, int, int]] = None
+) -> Tuple[Optional[List[int]], Optional[List[int]], List[Tuple[int, int, int, int]]]:
     """Detect blue zones (Theme 2 B/C boxes) and return adapted HSV bounds + bboxes."""
     seed = cv2.inRange(hsv, np.array([88, 65, 50], dtype=np.uint8), np.array([136, 255, 255], dtype=np.uint8))
     seed = cv2.morphologyEx(seed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
@@ -146,6 +182,11 @@ def _adapt_blue_hsv(hsv: np.ndarray, cfg: Dict[str, Any]) -> Tuple[Optional[List
         if 180.0 <= area <= 0.12 * img_area:
             cands.append((area, lbl))
     cands.sort(reverse=True)
+    if red_bbox is not None:  # blue squares of this board only (second board, window panes and clothes are ignored)
+        box = {tuple(int(v) for v in stats[lbl, :4]): (area, lbl) for area, lbl in cands}
+        near = parts_of_board(list(box), red_bbox)
+        parts = [pick_board_part(near, red_bbox, rel) for rel in (BOARD_B, BOARD_C)]
+        cands = [box[b] for b in dict.fromkeys(p for p in parts if p is not None)] or [box[b] for b in near]
     top = cands[:2]
     if not top:
         return None, None, []
@@ -165,6 +206,29 @@ def _adapt_blue_hsv(hsv: np.ndarray, cfg: Dict[str, Any]) -> Tuple[Optional[List
         for _, lbl in top
     ]
     return [h_lo, s_lo, v_lo], [h_hi, 255, 255], boxes
+
+
+def _estimate_px2cm_theme2(
+    ref: SceneReference, red_bbox: Optional[Tuple[int, int, int, int]], fallback_px2cm: float
+) -> Tuple[float, str]:
+    """Scale of the Theme 2 board from its dimensions in the project hand-out (red track 99 x 220 cm, B-C 175 cm, obstacle
+    50 cm, blue squares 20 cm): median of all visible parts, accepted only if at least three of them agree within 8 %."""
+    est: List[float] = []
+    if red_bbox is not None and min(red_bbox[2:4]) > 20:
+        est += [99.0 / red_bbox[2], 220.0 / red_bbox[3]]
+    if ref.zone_b_px is not None and ref.zone_c_px is not None:
+        est.append(175.0 / max(1.0, float(np.hypot(ref.zone_b_px[0] - ref.zone_c_px[0], ref.zone_b_px[1] - ref.zone_c_px[1]))))
+    if ref.obstacle_bbox is not None:
+        est.append(50.0 / max(1, ref.obstacle_bbox[2]))
+    sides = [float(np.sqrt(b[2] * b[3])) for b in (ref.zone_b_bbox, ref.zone_c_bbox) if b is not None]
+    if sides:
+        est.append(20.0 / float(np.mean(sides)))
+    if len(est) >= 3:
+        med = float(np.median(est))
+        agree = sum(abs(e / med - 1.0) <= 0.08 for e in est)
+        if agree >= 3:
+            return med, f"Theme 2 board ({agree}/{len(est)} dimensions agree)"
+    return fallback_px2cm, "open-loop (WARNING: board dimensions not recognised, kept existing px2cm)"
 
 
 def _estimate_px2cm_from_ref(ref: SceneReference, known_cm: float, fallback_px2cm: float) -> Tuple[float, str]:
@@ -218,7 +282,7 @@ def run_auto_calibration(
     hsv_full = cv2.cvtColor(clean_bg, cv2.COLOR_BGR2HSV)
 
     # 1. Locate red track & adapt Red HSV
-    red_mask, red_bbox = _find_best_red_component(hsv_full)
+    red_mask, red_bbox = _find_best_red_component(hsv_full, mode=eff_mode)
     vt = cfg["vision_track"]
     if red_mask is not None and red_bbox is not None:
         r_lo1, r_hi1, r_lo2, r_hi2 = _adapt_red_hsv(hsv_full, red_mask, cfg)
@@ -229,7 +293,7 @@ def run_auto_calibration(
         notes.append("WARNING: Red track not found cleanly; kept existing Red HSV.")
 
     # 2. Adapt Blue HSV (primarily for Theme 2 B/C zones)
-    b_lo, b_hi, blue_boxes = _adapt_blue_hsv(hsv_full, cfg)
+    b_lo, b_hi, blue_boxes = _adapt_blue_hsv(hsv_full, cfg, red_bbox if eff_mode == "theme2_race" else None)
     if b_lo is not None:
         notes.append(f"Blue HSV adapted ({len(blue_boxes)} zone(s)): low={b_lo}, high={b_hi}")
 
@@ -247,7 +311,7 @@ def run_auto_calibration(
         tw, th = max(1, x2 - x1), max(1, y2 - y1)
         pad_x = max(70, int(round(0.24 * tw)))
         pad_top = max(55, int(round(0.20 * th)))
-        pad_bot = max(90, int(round((0.35 if eff_mode == "theme2_race" else 0.28) * th)))
+        pad_bot = max(120, int(round((0.40 if eff_mode == "theme2_race" else 0.36) * th)))
         rx1 = max(0, x1 - pad_x)
         ry1 = max(0, y1 - pad_top)
         rx2 = min(fw, x2 + pad_x)
@@ -281,7 +345,10 @@ def run_auto_calibration(
 
     old_px2cm = float(cfg["camera"]["px2cm"])
     ref_pass1 = extract_scene_reference(roi_bg, tmp_cfg)
-    new_px2cm, shape_desc = _estimate_px2cm_from_ref(ref_pass1, known_cm, old_px2cm)
+    if eff_mode == "theme2_race":
+        new_px2cm, shape_desc = _estimate_px2cm_theme2(ref_pass1, red_bbox, old_px2cm)
+    else:
+        new_px2cm, shape_desc = _estimate_px2cm_from_ref(ref_pass1, known_cm, old_px2cm)
     tmp_cfg["camera"]["px2cm"] = new_px2cm
     ref_final = extract_scene_reference(roi_bg, tmp_cfg)
     path_len_cm = (

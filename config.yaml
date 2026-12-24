@@ -22,6 +22,11 @@ project:
   #   false = 連線真實 Tello 無人機 (192.168.10.1) 進行實際飛行
   dry_run: true
 
+  # dry_run 模擬受控體：
+  #   "real_tello" = 由 12/22 實飛鑑別的真實 Tello 模型 (含延遲、死區、起飛喚醒時間、氣流擾動)
+  #   "lab1"       = Lab 1 理想轉移函數 (無延遲、無死區)
+  sim_plant: "real_tello"
+
   # 影像來源：
   #   "camera"             = 使用外接 USB 攝影機 (實飛 / 現場預覽用)
   #   "../Lab2/MyStreamCam2.mp4" = 讀取錄影檔回放測試影像追蹤 (搭配 dry_run: true)
@@ -42,8 +47,9 @@ drone:
   cmd_timeout_s: 0.5            # UDP 指令逾時 (秒)
   min_battery_pct: 20           # 低於此電量拒絕起飛並警告
 
-  # 起飛與初始對位設定 (比賽零延遲優化：非同步起飛完成即立刻接手控制)
-  takeoff_hover_s: 0.0          # 0.0 = takeoff 回傳 ok 後零等待立刻進入對位/循跡 (原 2.5s)
+  # 起飛與初始對位設定 (比賽零延遲優化：升空達 30cm 即提前接手控制，免等 5.5s SDK 回應)
+  takeoff_hover_s: 0.0          # 0.0 = 升空後零等待立刻進入對位/循跡
+  early_takeoff_handoff_s: 2.3  # takeoff 發送滿 2.3s 且高度計 >=30cm 即提前接手 RC (立省 2~3s 空等！設 0 停用)
   initial_up_cm: 0              # 起飛後額外上升高度 (cm)，若起飛點太低可設 20~40
   auto_takeoff_on_start: false  # false = 按空白鍵(SPACE)起飛；true = 學完背景後自動起飛
 
@@ -63,11 +69,17 @@ drone:
     hold_yaw: 0                 # 偏航微調補償 (-20~20)
 
   # RC 輸出限幅與抗靜摩擦 (Tello rc 範圍 -100 ~ +100)
+  # 實飛系統鑑別結果 (6 次 R422 實飛)：
+  #   - 真實迴路延遲約 210~260 ms，橫向靜摩擦死區約 14~16 RC
+  #   - 垂直向上 (+c) 線性安全；垂直向下 (-c) 若無閉迴路下降速率控制，容易從 12 cm/s 跳入 >100 cm/s 渦環失速！
+  #   - 因此搭配「非對稱限幅 (+62/-25) + 閉迴路下降速率防墜守門員 (超過 26 cm/s 即主動反推最高 +85)」徹底杜絕後半圈失速！
   rc_limits:
-    max_x: 65                   # 水平最大 RC 輸出 (搭配 X 軸主動共振阻尼可高速零擺盪；初飛可選 Safe 檔 45)
-    max_z: 65                   # 垂直最大 RC 輸出 (與 X 軸均衡)
+    max_x: 46                   # 水平最大 RC 輸出 (搭配 vx 限速保護，高速轉彎不甩出)
+    max_z: 62                   # 預設垂直最大 RC (向上相容備援)
+    max_z_up: 62                # 向上爬升最大 RC (+c，右半弧高速爬升更俐落)
+    max_z_down: 25              # 向下俯降最大 RC (-c，且受閉迴路 vz 防墜守門員即時監控，絕不墜落！)
     deadband_rc: 0              # 小於此 RC 值直接歸零
-    min_effective_rc: 6         # 最小有效推力補償：當非零輸出時至少給到此值以克服風阻/死區 (0=關閉)
+    min_effective_rc: 12        # 最小有效推力補償：克服實飛 Tello 靜摩擦死區，左右微調更跟手
 
 # ==============================================================================
 # 2. 外接攝影機與像素比例尺校正 [實飛必調 — 進場架好腳架後校正 px2cm 與 roi]
@@ -83,10 +95,10 @@ camera:
   # 圓形直徑 150 cm / 畫面中圓形直徑像素數 = px2cm
   # 例如 720p 畫面中 150 cm 圓約佔 500 px -> 150 / 500 = 0.30 cm/px
   # 可執行 python python/calibrate_scale.py 點兩點自動校正並更新此值！
-  px2cm: 0.44261
+  px2cm: 0.47601
   # 感興趣區域 ROI [x, y, w, h]，設為 [0, 0, 0, 0] 表示使用全畫面
   # 強烈建議框出地圖牆面範圍，避免旁邊走動的人被 GMM 當成無人機！
-  roi: [376, 3, 549, 717]
+  roi: [386, 60, 531, 562]
 
 # ==============================================================================
 # 3. 無人機影像追蹤參數 [實飛必調 — 陰影剔除/靜止防消失/反光片] (Lab 2 v9)
@@ -96,18 +108,25 @@ vision_drone:
   #   "hybrid"  : GMM 背景相減 + 靜態背景差分 + 可選色彩標記輔助 (最推薦！懸停也不會消失)
   #   "gmm"     : 純 Lab 2 v9 GMM 動態背景模型
   #   "bg_diff" : 純靜態背景相減 (抗懸停消失最佳，但環境光不能劇烈變化)
-  method: "bg_diff"
+  #   "vmax"    : 比較 max(B,G,R) 與乾淨背景的比值 (紅線與白牆一樣亮，機身一律偏暗；雜訊最小、最快，新版預設)
+  method: "vmax"
+  vmax_ratio: 0.62              # 低於背景亮度的 62% 視為機身 (牆面淺影約 0.8~0.9，不會誤判)
+  wall_shadow:                  # 量測「機身下緣 -> 牆上影子」的距離，供 controller.wall_guard 使用 (僅 vmax 模式)
+    enabled: true
+    contrast: 0.034             # 比兩側牆面暗 3.4% 以上視為影子 (14 段實飛影片：健康飛行 0 次誤報)
+    contrast_near: 0.070        # 緊貼機身下緣的前 10 列用較高門檻，避開腳架與殘影
+    tau_s: 0.25                 # 影像平均時間 (s)
 
   bg_learn_frames: 25           # 起飛前學習乾淨背景的幀數
   blur_sigma: 1.5               # 高斯模糊 sigma (1.5 保持遠處小機身銳利)
-  shadow_thresh: 150            # 白牆陰影絕對亮度上限 (0~255)，高於此亮度視為牆面反光/淺影
+  shadow_thresh: 108  # 白牆陰影絕對亮度上限 (0~255)，高於此亮度視為牆面反光/淺影
   shadow_ratio_max: 0.70        # 光度陰影比值上限 (gray/bg > 0.70 且不夠暗則視為白牆陰影剔除)
-  shadow_dark_floor: 95         # 絕對深色保護門檻：亮度 <= 95 一律保留 (避免飛過紅線時被誤刪)
+  shadow_dark_floor: 66  # 絕對深色保護門檻：亮度 <= 95 一律保留 (避免飛過紅線時被誤刪)
   suppress_brighter_hole: true  # 起飛後只追比乾淨背景暗的實體機身，過濾無人機離開地板留下的亮色破洞殘影
   gmm_history: 400              # GMM 記憶長度 (越大越不容易把懸停無人機學進背景)
   gmm_var_threshold: 22.0       # GMM 前景變異數門檻
   gmm_learning_rate: 0.002      # 起飛後 GMM 學習率 (調小以防止懸停時無人機融入背景)
-  static_diff_thresh: 18        # 靜態背景差門檻 (0~255)
+  static_diff_thresh: 17  # 靜態背景差門檻 (0~255)
 
   # 形態學濾波 (Lab2 v9 三明治形態學 — 縮小閉運算半徑避免把機身與牆面陰影黏在一起)
   pre_min_area_px: 15           # 閉運算前去除極小噪點
@@ -144,14 +163,14 @@ vision_drone:
 vision_track:
   # 紅色軌跡 HSV 範圍 (OpenCV H: 0~179，紅色橫跨 0 附近與 170~179)
   # 若現場燈光偏暖/偏冷，請執行 python python/calibrate_hsv.py 微調
-  red_hsv_low1: [0, 85, 70]
-  red_hsv_high1: [10, 255, 255]
-  red_hsv_low2: [165, 85, 70]
+  red_hsv_low1: [0, 122, 91]
+  red_hsv_high1: [8, 255, 255]
+  red_hsv_low2: [172, 122, 91]
   red_hsv_high2: [179, 255, 255]
 
   # Theme 2 藍色方塊 (B 點與 C 點) HSV 範圍
-  blue_hsv_low: [95, 90, 70]
-  blue_hsv_high: [130, 255, 255]
+  blue_hsv_low: [96, 55, 45]
+  blue_hsv_high: [121, 255, 255]
   blue_min_area_px: 200
 
   # Theme 2 黑色障礙物 HSV 亮度上限 (僅供顯示與安全檢查)
@@ -168,22 +187,32 @@ vision_track:
   corner_smooth_cm: 10.5        # 轉角圓滑化半徑 (cm)：0=完全貼緊尖直角；8~11=流暢過彎弧線以大幅縮短時間
   corner_smooth_max_offset_cm: 4.5  # 轉角圓滑最大偏離中線公分數 (同時自動受限於紅線寬度，確保絕不飛出紅帶)
 
-  # 前瞻追蹤與貼線煞車演算法 (Lookahead + Phase-Lead Feedforward + Predictive Corner Slowdown)
-  # 想要更貼線：縮小 lookahead_cm、降低 tangent_feedforward_x/z_rc、或縮小 error_slowdown_cm
+  # 前瞻追蹤與貼線煞車演算法 (依 12/22 六趟實飛 SysID 調校：起飛破靜摩擦 + 閉迴路防墜守門員 + 頂弧防甩出)
+  # 想要更貼線：縮小 lookahead_cm 或選 Safe 檔；想要更快：HUD 按 ] 調速 (防墜守門員全程強制生效)
   lookahead_cm: 7.5             # 前瞻追蹤距離 (cm)，已改為連續弧長插值 + 急彎自動縮短
   progress_search_window: 16    # 局部搜尋視窗 (高速時放寬防卡點，程式內限制單幀最多前進 3 格防跳角)
-  tangent_feedforward_rc: 28.0  # 預設切線巡航前饋基準 (若未設分軸值則沿用此值)
-  tangent_feedforward_x_rc: 28.0  # 水平 X 軸切線前饋 (搭配 X 軸主動阻尼濾波器高速不晃)
-  tangent_feedforward_z_rc: 30.0  # 垂直 Z 軸切線前饋 (與 X 軸接近均速，自然平順)
-  ff_lead_x_s: 1.15             # X 軸相位超前前饋時間常數 (對應阻尼化後有效相位延遲 2*zd/wd)
-  ff_lead_z_s: 0.10             # Z 軸輕量相位超前
-  ff_lead_tau_s: 0.14           # 相位超前微分低通濾波時間常數 (秒)，確保輸出平順且零相位落後
-  error_slowdown_cm: 9.5        # 偏離中心線達此公分數時自動減速煞車，優先吸回紅線！
-  corner_slowdown: 0.92         # 遇 90 度急轉彎自動減速比例
-  corner_lookahead_cm: 48.0     # 提前預判宏觀 90 度彎道距離 (cm)：不影響圓形，專煞方形直角
-  corner_brake_gain: 1.20       # 進垂直邊前主動反打煞車水平速度增益 (消除進彎甩出)
-  finish_brake_cm: 30.0         # 閉環終點前平滑降速距離 (cm)，避免衝過起點浪費降落對位時間
-  finish_tolerance_cm: 15.0     # 到達終點/起點完成圈數判定半徑 (cm)
+  tangent_feedforward_rc: 26.0  # 預設切線巡航前饋基準 (若未設分軸值則沿用此值)
+  tangent_feedforward_x_rc: 26.0      # 水平 X 軸切線前饋 (穩跨 15 RC 靜摩擦死區，搭配 max_vx_cm_s 頂弧不甩出)
+  tangent_feedforward_z_rc: 48.0      # 預設垂直 Z 軸切線前饋 (向上相容備援)
+  tangent_feedforward_z_up_rc: 48.0   # 向上爬升切線前饋 (右半弧順暢 35~45 cm/s 高速爬升)
+  tangent_feedforward_z_down_rc: 22.0 # 向下俯降切線前饋 (由閉迴路 max_descent_cm_s 即時調控，快且絕不失速)
+  ff_lead_x_s: 0.22             # X 軸輕量相位超前 (補償 220ms 迴路延遲)
+  ff_lead_z_s: 0.05             # Z 軸輕量相位超前
+  ff_lead_tau_s: 0.18           # 相位超前微分低通濾波時間常數 (秒)
+  error_slowdown_cm: 24.0       # 偏離中心線達此公分數時平滑減速 (起飛略高於底線 10cm 時不會被壓進死區！)
+  error_slowdown_floor: 0.55    # 偏線時最低保留前饋比例，確保起飛立刻啟動不卡頓
+  corner_slowdown: 0.78         # 遇 90 度急轉彎自動減速比例
+  corner_lookahead_cm: 30.0     # 提前預判宏觀 90 度彎道距離 (cm)：不影響圓形，專煞方形直角
+  corner_brake_gain: 0.0        # 改由下方閉迴路速度守門員 (max_vx_cm_s) 平滑限速
+  max_descent_cm_s: 26.0        # [核心防墜守門員] 最大允許下降速率 (cm/s)：達標即歸零負油門，超速即主動反推煞停！
+  descent_brake_gain: 3.6       # 下降超速反推增益 (RC / (cm/s))：實測 0.2s 內即可煞住任何渦環/壓降下墜
+  emergency_up_rc: 85           # 緊急防墜向上推力上限 (突破 Safe/Fast 的 max_z_up 限制，徹底杜絕墜地！)
+  max_vx_cm_s: 54.0             # 水平閉迴路限速 (cm/s)：消除頂部加速至 97cm/s 導致左上角甩出紅線的問題
+  vx_brake_gain: 0.55           # 水平超速平滑阻尼增益
+  launch_boost_rc_x: 26.0       # 起飛破靜摩擦啟動推力：切入 TRACKING 後若 |vx|<14cm/s 立刻給足 26 RC，起動即關閉！
+  launch_boost_window_s: 1.2    # 啟動破靜摩擦最長視窗 (秒)
+  finish_brake_cm: 28.0         # 閉環終點前平滑降速距離 (cm)，避免衝過起點浪費降落對位時間
+  finish_tolerance_cm: 16.0     # 到達終點/起點完成圈數判定半徑 (cm)
 
   # Theme 2 藍方塊切換判定
   zone_b_reach_cm: 22.0         # 到達上方藍方塊 B 切換至雷射導引的距離門檻 (cm)
@@ -194,7 +223,7 @@ vision_track:
 # 5. 雷射筆導引偵測設定 [實飛必調 (Theme 2) — 依現場紅/綠雷射筆調整]
 # ==============================================================================
 vision_laser:
-  color: "green"                # "red" (紅光雷射筆) 或 "green" (綠光雷射筆)
+  color: "green"                # "red" (紅光雷射筆) 或 "green" (綠光雷射筆)；起飛前會先學背景，紅線與藍方塊邊緣不會被當成光點
   # 紅光雷射通常中心過曝偏白，外圈帶高飽和紅/洋紅，HSV 容許度稍寬但要求高亮度 V
   red_hsv_low1: [0, 60, 190]
   red_hsv_high1: [15, 255, 255]
@@ -222,33 +251,92 @@ vision_laser:
 #     是針對無因次化模擬模型設計的。在實體飛行時，誤差 e_cm 往往為 5~30 cm，
 #     因此請在此直接調整「物理 RC/cm」增益！(我們在 MATLAB 中也會同步做物理比例換算驗證)
 controller:
-  # --- (A) 循跡飛行 PIDF (Theme 1 & Theme 2 A->B) ---
+  # --- (0) 循跡控制器選擇 ---
+  #   "predictive" : 模型預測式 2-DOF PID (延遲補償 + 反模型前饋，新版預設；參數在下方 predictive 區塊)
+  #   "legacy"     : 12/22 實飛用的 lookahead PIDF (使用 track_pid 與 vision_track 的 ff/lookahead 參數，備援用)
+  path_tracker: "predictive"
+
+  predictive:
+    # 巡航速度上限 (cm/s)：HUD 的 [ / ] 與 --speed-scale 會等比例縮放
+    cruise_vx_cm_s: 44.0        # 水平
+    climb_cm_s: 46.0            # 上升
+    descent_cm_s: 26.0          # 下降
+    accel_tangent_cm_s2: 45.0   # 沿線加減速上限
+    accel_corner_cm_s2: 50.0    # 過彎向心加速度上限 (決定直角彎速度)
+    finish_speed_cm_s: 14.0     # 回到 START 時的速度
+    # Theme 2 計時賽在速度選 Fast 時改用這組 (紅帶寬 20 cm 且沿線幾乎只上升，可以更快)；設成 {} 就與 Theme 1 相同
+    theme2_fast: {cruise_vx_cm_s: 50, climb_cm_s: 52, descent_cm_s: 30, accel_tangent_cm_s2: 55, accel_corner_cm_s2: 60}
+    # PID 增益 (kp: RC/cm、ki: RC/(cm*s)、kd: RC/(cm/s))，作用在「補償延遲後的預測誤差」上
+    # kw：固定漂移 (側風、機身配平) 的直接抵銷比例，0 = 只靠 ki 慢慢消除，1 = 全部抵銷
+    x:
+      kp: 1.91
+      ki: 0.11
+      kd: 1.47
+      kw: 0.80
+    z:
+      kp: 3.14
+      ki: 0.30
+      kd: 1.02
+      kw: 0.65
+    clock_gain: 2.5             # 參考點時鐘追隨實際進度的速度 (1/s)；落後時參考點會等飛機
+    path_smooth_cm: 3.3         # 參考路徑平滑 (cm)，越大直角切得越圓
+    time_smooth_s: 0.25         # 參考軌跡時間平滑 (s)，越大加減速越柔和
+    launch_speed_cm_s: 48.0     # 等待韌體開始聽 rc 時的起步指令
+    merge_speed_cm_s: 24.0      # 從懸停點併入紅線的速度 (太慢會到 1/4 圈才貼線)
+    direct_entry_cm: 34.0       # 懸停點離紅線在此距離內就直接斜切併線；改成 5 會先降到 START 再出發 (整圈都貼線，多花約 1.2 秒)
+    deadzone_blend_x: 3.6       # 死區反補償的平滑寬度 (cm/s)，越大小誤差時越柔和
+    deadzone_blend_z: 3.7
+    # 定點模式 (Theme 2 雷射導引、降落對位)；速度上限沿用上方 cruise / climb / descent
+    # k：每公分誤差要求的速度 (1/s)、damping：速度回授、ka：加速度回授、kw：漂移抵銷比例
+    point:
+      descent_scale: 1.15       # 定點模式下降速度倍率 (雷射段沒有紅線要貼，可稍快；防墜門檻不變)
+      x: {k: 1.4, damping: 0.80, ka: 0.15, kw: 0.65}
+      z: {k: 1.5, damping: 0.55, ka: 0.00, kw: 0.45}
+    # 狀態觀測器 (Kalman)：量測雜訊 (cm) 與加速度擾動 (cm/s^2)
+    meas_std_x_cm: 0.30
+    meas_std_z_cm: 0.19
+    accel_noise_x: 55.0
+    accel_noise_z: 44.0
+    rc_limits: {max_x: 50, max_z_up: 65, max_z_down: 42}
+    # 飛行中自動修正推力增益：以 tello_model 為起點，用已送出的 RC 與實際位移遞迴估計 (電量、機況不同時仍維持同樣手感)
+    # x / z：允許偏離模型的 1 倍標準差 (0 = 不修正)；min / max：修正倍率上下限
+    adapt: {x: 0.20, z: 0.10, min: 0.6, max: 2.2}
+    # 電腦變慢 (影像處理延後、掉幀) 時，自動把量到的額外延遲算進預測
+    lag_compensation: true
+    # 防墜守門員：下降速度超過 descent_cm_s + margin，或出現指令解釋不了的下沉 (slip) 即反推
+    guard_margin_cm_s: 8.0      # 門檻 = 26 + 8 = 34 cm/s；改成 0 就是舊版的 26 cm/s (模擬：圓形多 0.7 秒、RMSE 由 1.8 變 3.2 cm)
+    guard_slip_cm_s: 14.0       # 實飛健康飛行最大 13，真正失速 0.35 秒內就超過 60
+    emergency_up_rc: 100        # 墜落時的最大向上推力 (舊控制器沿用 vision_track.emergency_up_rc 的 85)
+    # 謹慎模式：離線超過 soft_error_cm 達 0.35 秒 (模型與實機差太多) 就把增益減半並放慢，寧可慢也不擺盪
+    soft_error_cm: 25.0
+
+  # --- (A) 循跡飛行 PIDF (Theme 1 & Theme 2 A->B，依 6 次實飛 SysID 調校) ---
   track_pid:
     x:
-      kp: 0.75                  # 搭配下方 x_damping_filter 主動消除 X 軸低阻尼共振後可穩定拉高 Kp
-      ki: 0.008                 # 小量積分消除穩態誤差而不造成過衝
-      kd: 0.38                  # 輕量阻尼 (不再需過大 Kd 放大雜訊)
+      kp: 0.58                  # 略提水平跟線剛性 (減少左半弧外側偏移，搭配 max_vx 限速零震盪)
+      ki: 0.010                 # 輕量積分消除穩態偏差而不過衝
+      kd: 0.72                  # 強阻尼抑制橫向擺盪與 90 度入彎過衝
       tf: 0.080                 # 微分低通濾波時間常數，確保輸出平順
       integral_limit: 120.0     # Anti-windup 積分夾限
-      error_deadband_cm: 1.0    # 誤差小於 1 cm 不積累微調，減少懸停抖動
+      error_deadband_cm: 1.2    # 誤差小於 1.2 cm 不觸發微調與 min_effective_rc，消除懸停抖動
     z:
-      kp: 1.60                  # 適中垂直增益：維持貼線同時消除高速垂直過衝與抽動
-      ki: 0.02
-      kd: 0.30                  # 柔順垂直阻尼，避免高頻油門抖動
-      tf: 0.080                 # 較平滑的微分濾波，讓上下飛行極度平順
+      kp: 1.45                  # 配合非對稱限幅 (+62/-25) 與閉迴路防墜守門員：爬升俐落、下降絕不失速
+      ki: 0.03
+      kd: 0.28                  # 柔順垂直阻尼，避免高頻油門抖動
+      tf: 0.080                 # 平滑微分濾波
       integral_limit: 120.0
-      error_deadband_cm: 1.0
+      error_deadband_cm: 1.2
 
   # --- (A2) X 軸主動共振阻尼補償器 (Biquad Pole-Zero Compensator) ---
-  # H(s) = (wd^2 / wz^2) * (s^2 + 2*zz*wz*s + wz^2) / (s^2 + 2*zd*wd*s + wd^2)
-  # 抵銷 Lab 1 X 軸低阻尼極點 (wn=1.0, zeta=0.45)，轉換成近臨界阻尼 (wd=1.5, zd=0.90)，
-  # 徹底根除上下飛行時的左右鐘擺晃動！
+  # 注意：實飛系統鑑別顯示真實 Tello 的 X 軸自然頻率為 wn=2.4~3.1 rad/s (阻尼比 0.5~0.85) 且有 ~220ms 迴路延遲，
+  # 而非 Lab 1 舊模型 (wn=1.0, 零延遲)。在實飛開啟 2.25x 高頻增益的 Biquad 會放大延遲造成 ±65 左右狂甩，
+  # 故實飛務必維持 enabled: false！
   x_damping_filter:
-    enabled: true
-    wz: 1.0                     # 對應 Lab 1 Gx(s) 自然頻率 wn
-    zz: 0.45                    # 對應 Lab 1 Gx(s) 阻尼比 zeta
-    wd: 1.50                    # 目標阻尼化後頻率 (rad/s)
-    zd: 0.90                    # 目標阻尼比 (0.88~0.92 幾乎無過衝與擺盪)
+    enabled: false
+    wz: 1.0                     # 對應 Lab 1 Gx(s) 自然頻率 wn (僅供 Lab 1 純零延遲模擬實驗參考)
+    zz: 0.45
+    wd: 1.50
+    zd: 0.90
 
   # --- (B) 雷射導引追隨 PIDF (Theme 2 B->C) ---
   laser_pid:
@@ -269,20 +357,37 @@ controller:
 
   # --- (C) 起飛後自動歸位到真正起點 (START) 再開始循跡 (零停頓直入模式) ---
   go_to_start:
-    enabled: true               # true = 若起飛偏移則平順歸位；若已在起點容許範圍內則 0 秒直入 TRACKING
-    kp_scale: 0.55              # 歸位時限幅比例，讓起飛歸位平順絕不暴衝回彈
-    tolerance_cm: 14.0          # 距離起點小於此半徑立即銜接循跡
+    enabled: true               # true = 若起飛偏移 >18cm 則快速平順歸位；在起點 18cm 內直接 0 秒進 TRACKING
+    kp_scale: 0.85              # 歸位時限幅比例 (實飛起飛對位更俐落，向下仍受 max_z_down 安全保護)
+    tolerance_cm: 18.0          # Tello 起飛高度約 40~50cm，放寬至 18cm 確保起飛完零停頓立刻銜接循跡！
     hold_time_s: 0.0            # 0.0 = 零停頓直入 (Touch-and-Go)，不浪費懸停秒數！
-    max_time_s: 4.0             # 最長等待歸位秒數 (超時即開始循跡)
+    max_time_s: 3.0             # 最長等待歸位秒數 (超時即開始循跡)
 
-  # --- (D) 前後深度平面維持 (利用乾淨 bbox 寬度變化回授控制 Pitch b 軸) ---
+  # --- (D) 前後深度平面維持 (利用物理尺寸驗證後的乾淨 bbox 寬度回授控制 Pitch b 軸) ---
+  # 起飛前把無人機擺在離牆約 50 cm (45~55 cm) 的位置，升空後自動鎖定該深度全程恆距貼牆高速飛行！
   depth_hold:
-    enabled: true               # true = 自動維持在起飛懸停時的前後平面，防止靠牆或貼鏡頭
-    ref_width_px: 0.0           # 0.0 = 起飛懸停期自動鎖定機身寬度中位數；亦可手動指定像素寬度
-    kp: 90.0                    # 比例增益：RC_b = kp * ((w_ema - w_ref) / w_ref) (經 3D 模擬實測調校)
-    deadband_ratio: 0.04        # ±4% 寬度變化內不輸出 pitch (避開 ±2px 雜訊，超過 ~9cm 即刻拉回)
-    max_rc: 14                  # 前後微調最大 RC 限幅 (足以抵抗 10~15 cm/s 空調氣流，不干擾 X/Z 循跡)
-    width_ema_alpha: 0.18       # 機身寬度低通濾波係數 (兼顧反應速度與抗雜訊)
+    enabled: true               # true = 自動維持在起飛懸停時的前後平面，貼近牆面且絕不撞牆
+    ref_width_px: 0.0           # 0.0 = 起飛懸停期自動鎖定機身寬度中位數 (程式已防雜訊誤鎖 16px!)
+    ref_samples: 20             # 用幾幀的中位數鎖定基準寬度 (約 0.7 秒，起飛後韌體本來就還不接受指令，不耽誤時間)
+    kp: 75.0                    # 比例增益：穩健維持恆定離牆距離，抗空調氣流不震盪
+    deadband_ratio: 0.05        # ±5% 寬度變化內不輸出 pitch (兼顧緊貼平面與抗橫滾表觀微縮)
+    max_rc: 12                  # 前後微調最大 RC 限幅 (足以穩扛空調氣流，絕不干擾 X/Z 高速循跡)
+    width_ema_alpha: 0.16       # 機身寬度低通濾波係數
+
+  # --- (D2) 防貼牆守門員：機身投在牆上的影子越靠近機身 = 離牆越近，太近就主動往後退 (優先於 depth_hold) ---
+  # 實飛影片證實 172834、164456 等 4 趟曾經貼著牆飛，而機身寬度只變化 2~3%，depth_hold 看不出來
+  wall_guard:
+    enabled: true
+    min_gap_cm: 24.0            # 影子與機身下緣的距離小於此值即後退 (約離牆 20 cm；0 = 已經碰牆)
+    kp: 0.9                     # 每不足 1 cm 增加多少 pitch RC
+    lead_s: 0.8                 # 依靠近速度提前反應的時間 (s)
+    max_rc: 16                  # 後退最大 RC 限幅
+    max_retreat_cm: 90.0        # 累計後退超過此值且機身明顯變大 (真的離開牆面) 影子卻還在 = 假影子，停止後退
+
+  # --- (D3) 失聯保護：不盲飛，直接就地降落 (0 = 關閉) ---
+  failsafe:
+    blind_land_s: 5.0           # 連續這麼久看不到飛機就自動降落 (看不到 0.4 秒時會先原地懸停)
+    no_response_land_s: 1.5     # 起步逾時後，鎖定的目標仍完全不動的容許時間 (鎖錯目標或 Wi-Fi 不通)
 
   # --- (E) 降落前對位收斂參數 ---
   landing_align:
@@ -290,6 +395,30 @@ controller:
     tolerance_cm: 12.0          # 對準目標誤差小於此值持續 hold_time_s 即執行降落
     hold_time_s: 0.20           # 快速確認穩定即降落 (原 0.8s)
     max_align_time_s: 2.5       # 超時直接降落避免浪費秒數
+    # Theme 2 降落平台只有 35 cm 寬：水平誤差與水平速度都要夠小才下達降落，最多對位 4 秒
+    platform_tolerance_x_cm: 5.0
+    platform_max_speed_cm_s: 8.0
+    platform_max_align_time_s: 4.0
+
+# ==============================================================================
+# 6b. 實飛系統鑑別模型 [predictive 控制器與 real_tello 模擬器共用]
+# ==============================================================================
+# 由 12/22 七趟完整實飛鑑別：v'' + 2*zeta*wn*v' + wn^2*v = wn^2 * K(y) * deadzone(rc(t - delay))
+tello_model:
+  x:
+    gain: 1.85                  # K：畫面中間高度的速度增益 (cm/s per RC)
+    deadzone_rc: 3.7            # 死區 (RC)
+    wn: 2.54                    # 速度迴路自然頻率 (rad/s)
+    zeta: 0.89                  # 阻尼比
+    delay_s: 0.135              # 相機 -> 指令 -> 機身反應的總延遲 (s)
+    height_slope: 0.41          # 增益隨高度變化：軌跡頂端 K*(1+0.41)，底端 K*(1-0.41)
+  z:
+    gain: 0.98
+    deadzone_rc: 8.8
+    wn: 4.03
+    zeta: 0.67
+    delay_s: 0.055
+    height_slope: 0.0
 
 # ==============================================================================
 # 7. Lab 1 / Lab 3 模型與模擬器參數 [僅模擬用 SIM ONLY — dry_run: false 實飛時完全不讀取]
@@ -311,6 +440,7 @@ lab1_lab3_reference:
   # Python dry_run 模式下的虛擬無人機物理映射 (RC -> cm/s 速度動態 + 3D 前後深度擾動)
   sim_rc_to_vel_cm_s: 1.4
   sim_noise_cm: 0.4
+  sim_twin_spread: 0.6                  # real_tello 模擬時每次飛行的參數隨機變化程度 (0=固定標準值，1=實飛觀察到的變化量)
   sim_depth_disturbance_enabled: true   # true = 模擬前後氣流漂移與針孔透視 bbox 縮放，實測 Y 軸 depth_hold！
   sim_depth_ref_cm: 220.0               # 模擬相機到飛行平面的基準距離 (cm)
   sim_depth_wind_cm_s: 10.0             # 模擬持續定向前後漂移風速 (cm/s，含 ±25% 小陣風；+往牆吹 / -往鏡頭吹；0=關閉)

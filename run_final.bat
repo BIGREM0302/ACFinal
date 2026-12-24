@@ -34,10 +34,15 @@ echo   14. MATLAB Real-Flight SysID + PIDF Re-Tune (sysid_and_retune.m)
 echo   15. MATLAB Pre-Flight Lab1/Lab3 Verification (sync + verify_controller_sim)
 echo   16. Collect Latest Theme 1 / Theme 2 Logs to latest_exp\ (for Git Push)
 echo.
+echo  [MODEL and SIMULATION TOOLS - Python]
+echo   17. Update Tello Model from Latest Live Flights (fit_tello_model.py)
+echo   18. Monte-Carlo Benchmark on the Identified Tello (twin_benchmark.py)
+echo   19. Report Figures: Model Fit, Kp/Ki/Kd Effect, Actual vs Ideal (report_figures.py)
+echo.
 echo    0. Exit
 echo ========================================================================
 set "choice="
-set /p "choice=Select option (0-16 or A, Enter = 3): "
+set /p "choice=Select option (0-19 or A, Enter = 3): "
 if "%choice%"=="" set "choice=3"
 
 if /i "%choice%"=="a" goto :optA
@@ -58,14 +63,21 @@ if "%choice%"=="13" goto :opt13
 if "%choice%"=="14" goto :opt14
 if "%choice%"=="15" goto :opt15
 if "%choice%"=="16" goto :opt16
+if "%choice%"=="17" goto :opt17
+if "%choice%"=="18" goto :opt18
+if "%choice%"=="19" goto :opt19
 goto :menu
 
 :optA
 echo.
 echo  [ONE-CLICK AUTO-CALIBRATION]
-echo  Automatically detects wall ROI, Red/Blue HSV, px2cm scale (150cm track), and room lighting!
+echo  Automatically detects wall ROI, Red/Blue HSV, px2cm scale and room lighting!
+echo    Enter = camera, Theme 1 board (LIVE, save)      p = photo test,  s = synthetic test (no save)
+echo    2     = camera, Theme 2 race board (LIVE, save)  2p = Theme 2 photo test (no save)
 set "ac_src="
-set /p "ac_src=Source [Enter=camera (LIVE & Save), p=photo test (--no-save), s=synthetic test (--no-save)]: "
+set /p "ac_src=Source [Enter / 2 / p / 2p / s]: "
+if /i "%ac_src%"=="2" goto :optA_race
+if /i "%ac_src%"=="2p" goto :optA_race_photo
 set "ac_cm="
 set /p "ac_cm=Known Theme 1 circle diameter / square side in cm (Enter=150): "
 if "%ac_cm%"=="" set "ac_cm=150"
@@ -78,6 +90,12 @@ goto :after_cmd
 goto :after_cmd
 :optA_syn
 "%PY_EXE%" python\auto_calibrate.py --video synthetic_square --mode theme1 --known-cm %ac_cm% --no-save
+goto :after_cmd
+:optA_race
+"%PY_EXE%" python\auto_calibrate.py --video camera --mode theme2_race
+goto :after_cmd
+:optA_race_photo
+"%PY_EXE%" python\auto_calibrate.py --video "realPhotos\LaserDirect (1).jpg" --mode theme2_race --no-save
 goto :after_cmd
 
 :opt1
@@ -97,17 +115,17 @@ goto :after_cmd
 
 :opt4
 call :ask_speed
-"%PY_EXE%" python\main.py --mode theme1 --dry-run --video "realPhotos\Circle_crop.jpg" %SPD_ARGS%
+"%PY_EXE%" python\main.py --mode theme1 --dry-run --auto-calibrate --video "realPhotos\Circle_crop.jpg" %SPD_ARGS%
 goto :after_cmd
 
 :opt5
 call :ask_speed
-"%PY_EXE%" python\main.py --mode theme1 --dry-run --video "realPhotos\Square_crop.jpg" %SPD_ARGS%
+"%PY_EXE%" python\main.py --mode theme1 --dry-run --auto-calibrate --video "realPhotos\Square_crop.jpg" %SPD_ARGS%
 goto :after_cmd
 
 :opt6
 call :ask_speed
-"%PY_EXE%" python\main.py --mode theme2_race --dry-run --video "realPhotos\LaserDirect (1).jpg" %SPD_ARGS%
+"%PY_EXE%" python\main.py --mode theme2_race --dry-run --auto-calibrate --video "realPhotos\LaserDirect (1).jpg" %SPD_ARGS%
 goto :after_cmd
 
 :opt7
@@ -199,6 +217,24 @@ goto :after_cmd
 "%PY_EXE%" python\collect_latest_exp.py
 goto :after_cmd
 
+:opt17
+set "fit_n="
+set /p "fit_n=Number of latest live flights to use (Enter=2): "
+if "%fit_n%"=="" set "fit_n=2"
+"%PY_EXE%" python\fit_tello_model.py --last %fit_n%
+set "fit_w="
+set /p "fit_w=Write these values to config.yaml? [y/N]: "
+if /i "%fit_w%"=="y" "%PY_EXE%" python\fit_tello_model.py --last %fit_n% --apply
+goto :after_cmd
+
+:opt18
+"%PY_EXE%" python\twin_benchmark.py
+goto :after_cmd
+
+:opt19
+"%PY_EXE%" python\report_figures.py
+goto :after_cmd
+
 :after_cmd
 echo.
 pause
@@ -208,17 +244,19 @@ goto :menu
 set "SPD_ARGS="
 echo.
 echo  Speed Profile (runtime only, does NOT edit config.yaml; also press [ / ] in HUD):
-echo    1. Fast / Config Default  [Enter]
-echo    2. Safe Live First-Flight (ff 16/20, max 45/48)
-echo    3. Conservative           (ff 10/14, max 35/38)
-echo    4. Custom (enter scale e.g. 0.75, OR "ff_x ff_z [max_x max_z]")
+echo    1. Fast [Enter]           (horizontal 44, up 46, down 26 cm/s; Theme 2: 50 / 52 / 30)
+echo    2. Safe First-Flight      (horizontal 32, up 32, down 20 cm/s)
+echo    3. Conservative           (horizontal 26, up 26, down 16 cm/s)
+echo    4. Custom (enter scale e.g. 0.85, OR "vx vup vdown" in cm/s e.g. 48 50 26)
+echo    5. Legacy controller flown on 2026-12-22 (backup)
 set "spd_c="
-set /p "spd_c=Select speed [1-4, Enter=1]: "
+set /p "spd_c=Select speed [1-5, Enter=1]: "
 if "%spd_c%"=="" goto :eof
 if "%spd_c%"=="1" goto :eof
 if "%spd_c%"=="2" goto :ask_speed_safe
 if "%spd_c%"=="3" goto :ask_speed_cons
 if "%spd_c%"=="4" goto :ask_speed_custom
+if "%spd_c%"=="5" goto :ask_speed_legacy
 goto :eof
 
 :ask_speed_safe
@@ -229,19 +267,21 @@ goto :eof
 set "SPD_ARGS=--speed-preset conservative"
 goto :eof
 
+:ask_speed_legacy
+set "SPD_ARGS=--controller legacy"
+goto :eof
+
 :ask_speed_custom
 set "c_in="
-set /p "c_in=Enter scale (e.g. 0.7) OR 'ff_x ff_z [max_x max_z]' (e.g. 16 20 45 48): "
+set /p "c_in=Enter scale (e.g. 0.7) OR 'vx vup vdown' in cm/s (e.g. 48 50 26): "
 if "%c_in%"=="" goto :eof
-for /f "tokens=1-4" %%a in ("%c_in%") do (
+for /f "tokens=1-3" %%a in ("%c_in%") do (
     if "%%b"=="" (
         set "SPD_ARGS=--speed-scale %%a"
     ) else if "%%c"=="" (
-        set "SPD_ARGS=--ff-x %%a --ff-z %%b"
-    ) else if "%%d"=="" (
-        set "SPD_ARGS=--ff-x %%a --ff-z %%b --max-x %%c"
+        set "SPD_ARGS=--vx %%a --vup %%b"
     ) else (
-        set "SPD_ARGS=--ff-x %%a --ff-z %%b --max-x %%c --max-z %%d"
+        set "SPD_ARGS=--vx %%a --vup %%b --vdown %%c"
     )
 )
 goto :eof

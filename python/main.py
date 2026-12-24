@@ -3,6 +3,7 @@
 import argparse
 import csv
 import math
+import os
 import queue
 import threading
 import time
@@ -19,9 +20,10 @@ from auto_calibrate import apply_auto_calibration_to_cfg, run_auto_calibration
 from config_loader import load_config, open_camera_capture, resolve_video_source
 from hud_visualizer import render_hud
 from mission_manager import MissionManager, MissionPhase, PHASE_NAMES
-from tello_driver import SimulatedTelloDriver, TelloUDPDriver
+from tello_driver import SimulatedTelloDriver, TelloUDPDriver, TwinTelloDriver
+from tello_twin import LaserOperator
 from track_extractor import LaserSpotDetector, extract_scene_reference, generate_synthetic_wall, normalize_mode
-from vision_tracker import DroneVisionTracker
+from vision_tracker import DroneDetection, DroneVisionTracker
 
 
 class AsyncVideoWriter:
@@ -59,25 +61,56 @@ class ThreadedCamera:
     def __init__(self, cap: cv2.VideoCapture):
         self.cap = cap
         self.lock = threading.Lock()
+        self.new_frame = threading.Condition(self.lock)
         self.ret = False
         self.frame: Optional[np.ndarray] = None
+        self.seq = 0            # frame counter
+        self.t_frame = 0.0      # de-jittered capture time (perf_counter seconds)
+        self._period = 1.0 / 30.0
         self.stopped = False
         self.thread = threading.Thread(target=self._reader, daemon=True)
         self.thread.start()
 
     def _reader(self) -> None:
+        last, pace, skipped = 0.0, self._period, 0
         while not self.stopped:
             ret, frame = self.cap.read()
+            now = time.perf_counter()
+            if ret:
+                # After a stall the first frames may have waited in a buffer: they show where the drone WAS, but would get
+                # the present time and turn the speed estimate around. Leave them out until the camera has its pace again.
+                gap, last = (now - last if last else self._period), now
+                late = (gap > max(0.12, 3.0 * pace)) if skipped == 0 else (skipped < 3 and gap < 0.5 * pace)
+                pace += 0.1 * (min(gap, 0.3) - pace)
+                skipped = skipped + 1 if late else 0
+                if late:
+                    continue
             with self.lock:
                 self.ret = ret
                 if ret:
                     self.frame = frame
+                    self.seq += 1
+                    # USB delivery jitters by a few ms: follow it with a slow phase-locked frame clock
+                    pred = self.t_frame + self._period
+                    err = now - pred
+                    if abs(err) > 0.4 * self._period:
+                        self.t_frame = now
+                    else:
+                        self.t_frame = pred + 0.25 * err
+                        self._period = max(0.015, min(0.070, self._period + 0.01 * err))
+                    self.new_frame.notify_all()
             if not ret:
                 time.sleep(0.01)
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         with self.lock:
             return self.ret, None if self.frame is None else self.frame.copy()
+
+    def wait_new(self, last_seq: int, timeout_s: float = 0.10) -> Tuple[int, float, Optional[np.ndarray]]:
+        """Block until a frame newer than last_seq arrives; returns its number, capture time and image as one set."""
+        with self.new_frame:
+            self.new_frame.wait_for(lambda: self.seq > last_seq or self.stopped, timeout=timeout_s)
+            return self.seq, self.t_frame, None if self.frame is None else self.frame.copy()
 
     def release(self) -> None:
         self.stopped = True
@@ -119,6 +152,98 @@ def _draw_virtual_drone(frame: np.ndarray, x_px: float, y_px: float, scale: floa
     cv2.circle(frame, (cx, cy - max(4, int(round(10 * s)))), led_r, (0, 220, 255), -1)
 
 
+def _draw_virtual_tello(frame: np.ndarray, x_px: float, y_px: float, width_px: float, shadow_px: Optional[float] = None) -> None:
+    """Draw a side-view Tello silhouette of the given apparent width (what the wall camera really sees)."""
+    w = max(16.0, float(width_px))
+    if shadow_px is not None and shadow_px < 90.0:  # soft shadow on the wall, fainter the farther the drone is from it
+        xs = np.arange(max(0, int(x_px - 0.6 * w)), min(frame.shape[1], int(x_px + 0.6 * w)))
+        ys = np.arange(max(0, int(y_px + 0.1 * w + shadow_px)), min(frame.shape[0], int(y_px + 0.7 * w + shadow_px)))
+        if len(xs) and len(ys):
+            fx = np.exp(-(((xs - x_px) / (0.42 * w)) ** 4))
+            fy = np.exp(-(((ys - (y_px + 0.38 * w + shadow_px)) / (0.22 * w)) ** 4))
+            dark = (0.05 + 0.12 * math.exp(-shadow_px / 12.0)) * min(1.0, (90.0 - shadow_px) / 20.0)
+            roi = frame[ys[0] : ys[-1] + 1, xs[0] : xs[-1] + 1]
+            roi[:] = (roi * (1.0 - dark * np.outer(fy, fx)[..., None])).astype(np.uint8)
+    col = (30, 32, 36)
+    c = np.array([x_px, y_px], dtype=np.float64)
+
+    def pt(dx: float, dy: float) -> Tuple[int, int]:
+        q = c + np.array([dx, dy]) * w
+        return int(round(q[0] * 8)), int(round(q[1] * 8))
+
+    body = np.array([pt(-0.20, -0.03), pt(-0.10, -0.09), pt(0.10, -0.09), pt(0.20, -0.03), pt(0.17, 0.07), pt(-0.17, 0.07)])
+    cv2.fillPoly(frame, [body.astype(np.int32)], col, cv2.LINE_AA, 3)
+    for side in (-1.0, 1.0):
+        cv2.line(frame, pt(side * 0.15, 0.0), pt(side * 0.33, 0.06), col, max(2, int(w * 0.09)), cv2.LINE_AA, 3)
+        cv2.line(frame, pt(side * 0.16, -0.13), pt(side * 0.47, -0.13), col, max(2, int(w * 0.07)), cv2.LINE_AA, 3)
+        cv2.line(frame, pt(side * 0.47, -0.13), pt(side * 0.33, 0.06), col, max(1, int(w * 0.04)), cv2.LINE_AA, 3)
+        cv2.line(frame, pt(side * 0.30, 0.0), pt(side * 0.30, 0.15), col, max(2, int(w * 0.06)), cv2.LINE_AA, 3)
+
+
+def _apply_speed_preset(cfg: Dict[str, Any], preset: Optional[str]) -> None:
+    """Runtime speed presets of the predictive tracker (cruise speeds in cm/s; config.yaml is never modified)."""
+    table = {
+        "safe": dict(cruise_vx_cm_s=32.0, climb_cm_s=32.0, descent_cm_s=20.0, accel_tangent_cm_s2=32.0, accel_corner_cm_s2=34.0),
+        "conservative": dict(cruise_vx_cm_s=26.0, climb_cm_s=26.0, descent_cm_s=16.0, accel_tangent_cm_s2=28.0, accel_corner_cm_s2=26.0),
+    }
+    if preset in table and "predictive" in cfg["controller"]:
+        cfg["controller"]["predictive"].update(table[preset], theme2_fast=None)
+
+
+def _speed_text(mission: MissionManager, out: Tuple[float, float, int, int]) -> str:
+    """Console text after a speed key was pressed."""
+    if mission.predictive:
+        lim = mission.pc.lim
+        return f"{int(round(mission.speed_scale * 100))}% -> v={lim.vx:.0f}/{lim.vz_up:.0f}/-{lim.vz_down:.0f} cm/s"
+    return (
+        f"{int(round(mission.speed_scale * 100))}% -> ff={out[0]}/{out[1]}/-{mission.ff_z_down_rc}, "
+        f"max={out[2]}/{out[3]}/-{mission.rc_limits.get('max_z_down', out[3])}"
+    )
+
+
+def _print_flight_summary(records: List[Dict[str, Any]], touchdown_s: float = math.nan) -> None:
+    """One-look flight result in the console right after landing."""
+    trk = [r for r in records if r["phase"] == "TRACKING" and not math.isnan(r["px_x"])]
+    if len(trk) < 5:
+        return
+    e = np.array([r["err_radial_cm"] for r in trk], dtype=np.float64)
+
+    def speed_x(i: int) -> float:  # horizontal speed over the last five frames
+        a, b = records[max(0, i - 5)], records[i]
+        return abs(b["real_x_cm"] - a["real_x_cm"]) / max(1e-3, b["time_s"] - a["time_s"])
+
+    moving = next((r["time_s"] for i, r in enumerate(records) if speed_x(i) > 8.0), math.nan)
+    whole = [r["err_radial_cm"] for r in records if moving <= r["time_s"] <= trk[-1]["time_s"] and not math.isnan(r["px_x"])]
+    entry = f" (含切入段 {np.sqrt(np.mean(np.square(whole))):.2f}cm)" if whole else ""
+    bat0, bat1 = records[0]["bat"], records[-1]["bat"]
+    dur = max(1.0, records[-1]["time_s"] - records[0]["time_s"])
+    print(
+        f"[Result] 總時間(SPACE->LAND)={records[-1]['time_s']:.2f}s | 開始移動={moving:.2f}s | 循跡={trk[-1]['time_s'] - trk[0]['time_s']:.2f}s | "
+        f"RMSE={np.sqrt(np.mean(e ** 2)):.2f}cm{entry} P90={np.percentile(e, 90):.1f}cm Max={e.max():.1f}cm | 電量 {bat0}%->{bat1}%"
+    )
+    if math.isfinite(touchdown_s):  # the firmware lands on its own after the command
+        above = records[-1]["tof_cm"]  # distance to the floor or platform below ("h" can be 40 cm too low)
+        above = f"，從離地約 {above:.0f}cm 開始" if 0 < above <= 400 else ""
+        print(f"[Result] SPACE 到落地={records[-1]['time_s'] + touchdown_s:.1f}s (其中自動降落 {touchdown_s:.1f}s{above})")
+    laser = [r for r in records if r["phase"] == "LASER_GUIDANCE"]
+    if laser:
+        lead = [math.hypot(r["laser_x_cm"] - r["real_x_cm"], r["laser_y_cm"] - r["real_y_cm"]) for r in laser]
+        seen = [v for v in lead if not math.isnan(v)]
+        ahead = f"光點平均領先飛機 {np.mean(seen):.0f}cm (30~45cm 最好；瞄準前方 50cm 時平均約 40cm)" if seen else "沒有看到光點"
+        print(f"[Result] 雷射段：B->降落={records[-1]['time_s'] - laser[0]['time_s']:.2f}s | {ahead} | 看得到光點的時間 {100.0 * len(seen) / len(laser):.0f}%")
+    gx, gz, dx, dz = (records[-1].get(k, math.nan) for k in ("gain_x", "gain_z", "drift_x_cm_s", "drift_z_cm_s"))
+    if math.isfinite(gx) and dur > 6.0:
+        print(f"[Result] 實測推力反應 (模型 = 1.00)：水平 {gx:.2f} 倍、垂直 {gz:.2f} 倍 | 固定漂移：向右 {dx:+.1f}、向下 {dz:+.1f} cm/s")
+        if not (0.75 <= gx <= 1.4 and 0.8 <= gz <= 1.25 and abs(dx) <= 8.0 and abs(dz) <= 6.0):
+            print("[Result] 注意：這趟的反應與平常差很多，請檢查螺旋槳、電池、離牆距離與機頭方向，再用選單 17 更新模型")
+    gaps = np.array([r["wall_gap_cm"] for r in records], dtype=np.float64)
+    if np.isfinite(gaps).any() and np.nanmin(gaps) < 20.0:  # the shadow on the wall came close to the drone
+        touch = 100.0 * float(np.mean(gaps < 4.0))
+        print(f"[Result] 牆上影子最近離機身 {np.nanmin(gaps):.0f} cm (0 = 碰到牆){f'，{touch:.0f}% 的時間貼著牆' if touch > 1.0 else ''}：下次起飛點請再離牆遠一點，機頭正對牆面")
+    if bat0 - bat1 >= 3 and dur / max(1, bat0 - bat1) < 2.6:
+        print("[Result] 警告：電量下降過快 (每 1% 不到 2.6 秒)，這顆電池可能老化或壓降嚴重，正式上場請換另一顆！")
+
+
 def _draw_virtual_laser(frame: np.ndarray, x_px: float, y_px: float, color: str) -> None:
     cx, cy = int(round(x_px)), int(round(y_px))
     if color == "green":
@@ -128,32 +253,27 @@ def _draw_virtual_laser(frame: np.ndarray, x_px: float, y_px: float, color: str)
     cv2.circle(frame, (cx, cy), 3, (230, 255, 255), -1)
 
 
-def _synthetic_laser_target(
-    t_laser: float, ref, w: int, h: int
-) -> Tuple[float, float]:
-    """Scripted smooth path around the black obstacle from Zone B to Zone C in synthetic dry-run."""
-    bx, by = ref.zone_b_px if ref.zone_b_px else (w * 0.57, h * 0.17)
-    cx, cy = ref.zone_c_px if ref.zone_c_px else (w * 0.46, h * 0.78)
-    # Detour left around obstacle: B -> top-left clear of obstacle -> mid-left -> C
-    pts = np.array(
-        [
-            [bx, by],
-            [w * 0.24, h * 0.24],
-            [w * 0.23, h * 0.48],
-            [w * 0.26, h * 0.68],
-            [cx, cy],
-        ],
-        dtype=np.float64,
-    )
-    dur = 9.0
-    u = min(1.0, max(0.0, t_laser / dur)) * (len(pts) - 1)
-    idx = min(len(pts) - 2, int(u))
-    frac = u - idx
-    pt = (1.0 - frac) * pts[idx] + frac * pts[idx + 1]
-    return float(pt[0]), float(pt[1])
+def _use_precise_timer() -> None:
+    """Windows rounds every wait up to 15.6 ms by default; 1 ms resolution keeps the control loop on time."""
+    if os.name == "nt":
+        import ctypes
+
+        ctypes.windll.winmm.timeBeginPeriod(1)
+
+
+def _raise_priority() -> None:
+    """Live flights go first: a virus scan or a cloud sync in the background must not slow the control loop down."""
+    if os.name == "nt":
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p  # the default 32-bit int would cut the handle
+        k32.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00000080)  # HIGH_PRIORITY_CLASS
 
 
 def main() -> None:
+    _use_precise_timer()
     parser = argparse.ArgumentParser(description="NTUEE Automatic Control Final Project Runner")
     parser.add_argument("--config", default=None, help="Path to config.yaml")
     parser.add_argument(
@@ -171,13 +291,20 @@ def main() -> None:
         "--speed-preset",
         choices=["fast", "safe", "conservative"],
         default=None,
-        help="Runtime speed preset without editing config.yaml: fast (config default), safe (ff 16/26, max 45/55), conservative (ff 10/16, max 35/40)",
+        help="Runtime speed preset without editing config.yaml: fast (config default), safe (32/32/20 cm/s), conservative (26/26/16 cm/s)",
     )
-    parser.add_argument("--speed-scale", type=float, default=None, help="Multiply ff_x/ff_z and max_x/max_z by scale (e.g. 0.75)")
+    parser.add_argument("--speed-scale", type=float, default=None, help="Multiply cruise speeds (predictive) or ff/max RC (legacy) by scale (e.g. 0.75)")
+    parser.add_argument("--controller", choices=["predictive", "legacy"], default=None, help="Override controller.path_tracker for this run")
+    parser.add_argument("--vx", type=float, default=None, help="Predictive tracker: horizontal cruise speed (cm/s) for this run")
+    parser.add_argument("--vup", type=float, default=None, help="Predictive tracker: climb speed (cm/s) for this run")
+    parser.add_argument("--vdown", type=float, default=None, help="Predictive tracker: descent speed (cm/s) for this run")
+    parser.add_argument("--sim-plant", choices=["real_tello", "lab1"], default=None, help="Dry-run plant: identified real Tello or the ideal Lab 1 model")
     parser.add_argument("--ff-x", type=float, default=None, help="Override vision_track.tangent_feedforward_x_rc for this run")
-    parser.add_argument("--ff-z", type=float, default=None, help="Override vision_track.tangent_feedforward_z_rc for this run")
+    parser.add_argument("--ff-z", type=float, default=None, help="Override vision_track.tangent_feedforward_z_up_rc for this run")
+    parser.add_argument("--ff-z-down", type=float, default=None, help="Override vision_track.tangent_feedforward_z_down_rc for this run")
     parser.add_argument("--max-x", type=int, default=None, help="Override drone.rc_limits.max_x for this run")
-    parser.add_argument("--max-z", type=int, default=None, help="Override drone.rc_limits.max_z for this run")
+    parser.add_argument("--max-z", type=int, default=None, help="Override drone.rc_limits.max_z_up for this run")
+    parser.add_argument("--max-z-down", type=int, default=None, help="Override drone.rc_limits.max_z_down for this run")
     parser.add_argument(
         "--auto-calibrate",
         action="store_true",
@@ -201,48 +328,100 @@ def main() -> None:
     if args.video:
         cfg["project"]["video_source"] = args.video
 
+    if args.controller:
+        cfg["controller"]["path_tracker"] = args.controller
+    if args.sim_plant:
+        cfg["project"]["sim_plant"] = args.sim_plant
+    predictive = str(cfg["controller"].get("path_tracker", "legacy")).lower() == "predictive"
+    if predictive:
+        _apply_speed_preset(cfg, args.speed_preset)
+        for key, val in (("cruise_vx_cm_s", args.vx), ("climb_cm_s", args.vup), ("descent_cm_s", args.vdown)):
+            if val is not None:
+                cfg["controller"]["predictive"].update({key: max(10.0, min(70.0, float(val))), "theme2_fast": None})
+
     # Runtime speed overrides (in-memory only; never modifies Final/config.yaml)
     vt_cfg = cfg["vision_track"]
     rc_cfg = cfg["drone"]["rc_limits"]
     if args.speed_preset == "safe":
-        vt_cfg["tangent_feedforward_rc"] = 16.0
-        vt_cfg["tangent_feedforward_x_rc"] = 16.0
-        vt_cfg["tangent_feedforward_z_rc"] = 20.0
-        rc_cfg["max_x"] = 45
-        rc_cfg["max_z"] = 48
+        vt_cfg["tangent_feedforward_rc"] = 22.0
+        vt_cfg["tangent_feedforward_x_rc"] = 22.0
+        vt_cfg["tangent_feedforward_z_rc"] = 36.0
+        vt_cfg["tangent_feedforward_z_up_rc"] = 36.0
+        vt_cfg["tangent_feedforward_z_down_rc"] = 18.0
+        vt_cfg["max_descent_cm_s"] = 22.0
+        vt_cfg["max_vx_cm_s"] = 42.0
+        rc_cfg["max_x"] = 38
+        rc_cfg["max_z"] = 50
+        rc_cfg["max_z_up"] = 50
+        rc_cfg["max_z_down"] = 22
     elif args.speed_preset == "conservative":
-        vt_cfg["tangent_feedforward_rc"] = 10.0
-        vt_cfg["tangent_feedforward_x_rc"] = 10.0
-        vt_cfg["tangent_feedforward_z_rc"] = 14.0
-        rc_cfg["max_x"] = 35
-        rc_cfg["max_z"] = 38
+        vt_cfg["tangent_feedforward_rc"] = 17.0
+        vt_cfg["tangent_feedforward_x_rc"] = 17.0
+        vt_cfg["tangent_feedforward_z_rc"] = 28.0
+        vt_cfg["tangent_feedforward_z_up_rc"] = 28.0
+        vt_cfg["tangent_feedforward_z_down_rc"] = 16.0
+        vt_cfg["max_descent_cm_s"] = 18.0
+        vt_cfg["max_vx_cm_s"] = 34.0
+        rc_cfg["max_x"] = 32
+        rc_cfg["max_z"] = 42
+        rc_cfg["max_z_up"] = 42
+        rc_cfg["max_z_down"] = 20
 
     if args.speed_scale is not None:
         sc = max(0.30, min(1.50, float(args.speed_scale)))
         base_ff = float(vt_cfg.get("tangent_feedforward_rc", 8.0))
         base_ffx = float(vt_cfg.get("tangent_feedforward_x_rc", base_ff))
         base_ffz = float(vt_cfg.get("tangent_feedforward_z_rc", base_ff))
+        base_ffzu = float(vt_cfg.get("tangent_feedforward_z_up_rc", base_ffz))
+        base_ffzd = float(vt_cfg.get("tangent_feedforward_z_down_rc", base_ffz))
         vt_cfg["tangent_feedforward_rc"] = round(base_ff * sc, 2)
         vt_cfg["tangent_feedforward_x_rc"] = round(base_ffx * sc, 2)
         vt_cfg["tangent_feedforward_z_rc"] = round(base_ffz * sc, 2)
-        rc_cfg["max_x"] = int(max(15, min(100, round(float(rc_cfg["max_x"]) * sc))))
-        rc_cfg["max_z"] = int(max(15, min(100, round(float(rc_cfg["max_z"]) * sc))))
+        vt_cfg["tangent_feedforward_z_up_rc"] = round(base_ffzu * sc, 2)
+        vt_cfg["tangent_feedforward_z_down_rc"] = round(min(max(21.0, base_ffzd), base_ffzd * sc), 2)
+        base_mx = float(rc_cfg["max_x"])
+        base_mz = float(rc_cfg["max_z"])
+        base_mzu = float(rc_cfg.get("max_z_up", base_mz))
+        base_mzd = float(rc_cfg.get("max_z_down", base_mz))
+        rc_cfg["max_x"] = int(max(15, min(100, round(base_mx * sc))))
+        rc_cfg["max_z"] = int(max(15, min(100, round(base_mz * sc))))
+        rc_cfg["max_z_up"] = int(max(15, min(100, round(base_mzu * sc))))
+        rc_cfg["max_z_down"] = int(max(12, min(max(25, int(round(base_mzd))), round(base_mzd * sc))))
 
     if args.ff_x is not None:
         vt_cfg["tangent_feedforward_x_rc"] = float(args.ff_x)
         vt_cfg["tangent_feedforward_rc"] = float(args.ff_x)
     if args.ff_z is not None:
         vt_cfg["tangent_feedforward_z_rc"] = float(args.ff_z)
+        vt_cfg["tangent_feedforward_z_up_rc"] = float(args.ff_z)
+    if args.ff_z_down is not None:
+        vt_cfg["tangent_feedforward_z_down_rc"] = float(args.ff_z_down)
     if args.max_x is not None:
         rc_cfg["max_x"] = int(max(10, min(100, args.max_x)))
     if args.max_z is not None:
         rc_cfg["max_z"] = int(max(10, min(100, args.max_z)))
+        rc_cfg["max_z_up"] = int(max(10, min(100, args.max_z)))
+    if args.max_z_down is not None:
+        rc_cfg["max_z_down"] = int(max(10, min(100, args.max_z_down)))
 
-    print(
-        f"[Speed] Active config: ff_x={vt_cfg.get('tangent_feedforward_x_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
-        f"ff_z={vt_cfg.get('tangent_feedforward_z_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
-        f"max_x={rc_cfg['max_x']}, max_z={rc_cfg['max_z']}"
-    )
+    if predictive:
+        pv = cfg["controller"]["predictive"]
+        if args.speed_scale is not None:
+            for key in ("cruise_vx_cm_s", "climb_cm_s", "descent_cm_s", "accel_tangent_cm_s2"):
+                pv[key] = round(float(pv[key]) * sc, 1)
+            pv["accel_corner_cm_s2"] = round(float(pv["accel_corner_cm_s2"]) * sc * sc, 1)
+        print(
+            f"[Speed] Predictive tracker: vx={pv['cruise_vx_cm_s']}, up={pv['climb_cm_s']}, down={pv['descent_cm_s']} cm/s, "
+            f"guard={float(pv['descent_cm_s']) + float(pv.get('guard_margin_cm_s', 8.0)):.0f} cm/s"
+        )
+    else:
+        print(
+            f"[Speed] Active config: ff_x={vt_cfg.get('tangent_feedforward_x_rc', vt_cfg.get('tangent_feedforward_rc'))}, "
+            f"ff_z_up={vt_cfg.get('tangent_feedforward_z_up_rc', vt_cfg.get('tangent_feedforward_z_rc'))}, "
+            f"ff_z_down={vt_cfg.get('tangent_feedforward_z_down_rc', vt_cfg.get('tangent_feedforward_z_rc'))}, "
+            f"max_x={rc_cfg['max_x']}, max_z_up={rc_cfg.get('max_z_up', rc_cfg['max_z'])}, "
+            f"max_z_down={rc_cfg.get('max_z_down', rc_cfg['max_z'])}"
+        )
 
     raw_mode = str(cfg["project"]["mode"]).lower()
     mode = normalize_mode(raw_mode)
@@ -308,7 +487,7 @@ def main() -> None:
             synthetic_shape, int(cfg["camera"]["width"]), int(cfg["camera"]["height"])
         )
 
-    def read_base_frame() -> Tuple[bool, Optional[np.ndarray]]:
+    def read_base_frame(cam_frame: Optional[np.ndarray] = None) -> Tuple[bool, Optional[np.ndarray]]:
         if synthetic_base_frame is not None:
             return True, synthetic_base_frame.copy()
         if static_photo_frame is not None:
@@ -316,7 +495,9 @@ def main() -> None:
             if flip_h:
                 frm = cv2.flip(frm, 1)
             return True, frm
-        if threaded_cam is not None:
+        if cam_frame is not None:
+            ret, frm = True, cam_frame
+        elif threaded_cam is not None:
             ret, frm = threaded_cam.read()
         else:
             ret, frm = cap.read()
@@ -371,10 +552,25 @@ def main() -> None:
     for note in ref.notes:
         print(f"[Track] {note}")
 
-    # 3. Drone driver setup (create run_dir only after drone connection succeeds!)
-    driver = SimulatedTelloDriver(cfg) if dry_run else TelloUDPDriver(cfg)
+    # 3. Drone driver setup (check connection AND battery BEFORE creating run_dir!)
+    if dry_run:
+        sim_lab1 = str(cfg["project"].get("sim_plant", "real_tello")).lower() == "lab1"
+        driver = SimulatedTelloDriver(cfg) if sim_lab1 else TwinTelloDriver(cfg)
+        print(f"[Sim] 模擬受控體：{'Lab 1 理想模型' if sim_lab1 else '實飛鑑別之真實 Tello 模型'}")
+    else:
+        _raise_priority()
+        driver = TelloUDPDriver(cfg)
     if not driver.connect():
-        raise RuntimeError("無法連線至 Tello 無人機！請確認 Wi-Fi 是否連上 TELLO-xxxxxx。")
+        raise RuntimeError("無法連線至 Tello 無人機！請確認 Wi-Fi 是否連上 TELLO-xxxxxx（且未被 Windows 自動切走）。")
+
+    state0 = driver.get_state()
+    bat0 = int(state0.get("bat", 100))
+    print(f"[Drone] 連線成功！電量={bat0}% (dry_run={dry_run})")
+    if not dry_run and bat0 < int(cfg["drone"].get("min_battery_pct", 20)):
+        driver.close()
+        raise RuntimeError(f"電量過低 ({bat0}%)，請更換電池後再試！(若剛飛完可能為過熱或壓降)")
+    if not dry_run and bat0 <= 32:
+        print(f"[Drone] 警告：目前電量僅 {bat0}%！建議更換滿電電池，避免飛行後半段壓降觸發低電量下降！")
 
     run_dir.mkdir(parents=True, exist_ok=True)
     bg_path = run_dir / "bg.jpg"
@@ -390,18 +586,16 @@ def main() -> None:
 
     save_run_config()
 
-    state0 = driver.get_state()
-    print(f"[Drone] 連線成功！電量={state0.get('bat', '--')}% (dry_run={dry_run})")
-    if not dry_run and int(state0.get("bat", 100)) < int(cfg["drone"].get("min_battery_pct", 20)):
-        driver.close()
-        raise RuntimeError(f"電量過低 ({state0.get('bat')}%)，請更換電池後再試！")
-
     if isinstance(driver, SimulatedTelloDriver):
         sx_px, sy_px = ref.waypoints_px[0]
         driver.set_initial_position_cm(sx_px * px2cm, sy_px * px2cm)
+        driver.set_scene(ref.waypoints_px * px2cm, clean_bg.shape[0] * px2cm)
 
+    if not (use_synthetic or is_live_cam or static_photo_frame is not None):  # replay of a recording: play it to the end
+        cfg["controller"]["failsafe"] = {"blind_land_s": 0.0, "no_response_land_s": 0.0}
     mission = MissionManager(cfg, ref, px2cm)
     laser_detector = LaserSpotDetector(cfg)
+    laser_detector.learn(learned_frames if learned_frames else [clean_bg])
 
     # Interactive mouse laser pointer in dry-run Theme 2
     mouse_laser_px: List[Optional[Tuple[float, float]]] = [None]
@@ -428,21 +622,32 @@ def main() -> None:
     if bool(cfg["drone"].get("auto_takeoff_on_start", False)) or args.headless:
         up_cm = int(cfg["drone"].get("initial_up_cm", 0))
         driver.takeoff_async(initial_up_cm=up_cm)
-        if driver.is_flying:
-            mission.start_mission()
 
     records: List[Dict[str, Any]] = []
     trail_px: List[Tuple[float, float]] = []
     t_start = time.perf_counter()
     last_t = t_start
-    laser_phase_t0: Optional[float] = None
+    laser_person: Optional[LaserOperator] = None  # dry-run only: simulated person with the laser pointer
     fps_smooth = ctrl_rate
+    cam_seq = 0
+    det: Optional[DroneDetection] = None
+    vision_dt = 0.0  # time since the tracker has seen its last frame
+    land_thread: Optional[threading.Thread] = None
 
     try:
         while True:
-            t_loop_start = time.perf_counter()
+            fresh_frame = True
+            cam_frame: Optional[np.ndarray] = None
+            if threaded_cam is not None:
+                # Frame-synchronous loop: wake up on every new camera frame and use its capture time
+                seq_now, t_cap, cam_frame = threaded_cam.wait_new(cam_seq)
+                fresh_frame = seq_now > cam_seq
+                cam_seq = seq_now
+                t_loop_start = t_cap if fresh_frame else time.perf_counter()
+            else:
+                t_loop_start = time.perf_counter()
             dt = max(1e-3, t_loop_start - last_t)
-            last_t = t_loop_start
+            last_t = max(last_t, t_loop_start)
             elapsed = t_loop_start - t_start
             fps_smooth = 0.9 * fps_smooth + 0.1 * (1.0 / dt)
 
@@ -450,36 +655,48 @@ def main() -> None:
                 print("[Main] 達到 max-seconds 限制，安全降落結束。")
                 break
 
-            ok, frame = read_base_frame()
+            ok, frame = read_base_frame(cam_frame)
             if not ok or frame is None:
                 print("[Video] 影像串流結束。")
                 break
 
             # Inject virtual drone/laser into synthetic/photo/dry-run live-camera image (skip for pre-recorded .mp4 replay)
-            if isinstance(driver, SimulatedTelloDriver) and driver.is_flying and (use_synthetic or is_live_cam or static_photo_frame is not None):
+            sim_visible = driver.is_flying or getattr(driver, "takeoff_pending", False)
+            if isinstance(driver, SimulatedTelloDriver) and sim_visible and (use_synthetic or is_live_cam or static_photo_frame is not None):
                 sim_x_cm, sim_y_cm = driver.step_physics()
                 depth_scale = driver.get_depth_scale()
                 fh_s, fw_s = frame.shape[:2]
                 proj_x = (fw_s * 0.5) + (sim_x_cm / px2cm - fw_s * 0.5) * depth_scale
                 proj_y = (fh_s * 0.5) + (sim_y_cm / px2cm - fh_s * 0.5) * depth_scale
-                _draw_virtual_drone(frame, proj_x, proj_y, scale=depth_scale)
+                if isinstance(driver, TwinTelloDriver):
+                    shadow_cm = driver.shadow_offset_cm()
+                    _draw_virtual_tello(frame, sim_x_cm / px2cm, sim_y_cm / px2cm, driver.apparent_width_cm() / px2cm,
+                                        None if shadow_cm is None else shadow_cm / px2cm)
+                else:
+                    _draw_virtual_drone(frame, proj_x, proj_y, scale=depth_scale)
                 if mission.phase == MissionPhase.LASER_GUIDANCE:
-                    if laser_phase_t0 is None:
-                        laser_phase_t0 = elapsed
-                    if mouse_laser_px[0] is not None:
-                        lx, ly = mouse_laser_px[0]
-                    else:
-                        lx, ly = _synthetic_laser_target(
-                            elapsed - laser_phase_t0, ref, frame.shape[1], frame.shape[0]
-                        )
-                    _draw_virtual_laser(frame, lx, ly, str(cfg["vision_laser"].get("color", "red")))
+                    if laser_person is None:
+                        cm = lambda q: None if q is None else tuple(float(v) * px2cm for v in q)
+                        b_px = ref.zone_b_px or tuple(ref.waypoints_px[-1])
+                        c_px = ref.zone_c_px or (b_px[0], b_px[1] + 150.0 / px2cm)
+                        laser_person = LaserOperator(cm(b_px), cm(c_px), cm(ref.obstacle_bbox), np.random.default_rng())
+                        mouse_laser_px[0] = None  # only a mouse that moves from now on takes over
+                        print("[Sim] 雷射段開始：在 HUD 視窗移動滑鼠就能當雷射筆練習，不動滑鼠則由程式模擬操作者")
+                    spot_px = mouse_laser_px[0]
+                    if spot_px is None:
+                        spot = laser_person.spot(elapsed, (sim_x_cm, sim_y_cm))
+                        spot_px = None if spot is None else (spot[0] / px2cm, spot[1] / px2cm)
+                    if spot_px is not None:
+                        _draw_virtual_laser(frame, spot_px[0], spot_px[1], str(cfg["vision_laser"].get("color", "red")))
 
-            # Vision update
-            if mission.phase == MissionPhase.WAIT_START:
-                # Still visualize mask without firing tracking until started
-                det = tracker.update(frame, dt)
-            else:
-                det = tracker.update(frame, dt)
+            # Vision update (at the hand-over after take-off lock on the drone near START, not on a person or a bag)
+            handover = mission.phase == MissionPhase.WAIT_START and driver.is_flying
+            if handover:
+                tracker.expect_at(ref.waypoints_px[0])
+            vision_dt += dt
+            if fresh_frame or handover or det is None:  # a picture seen before would make the drone look like it stands still
+                det = tracker.update(frame, vision_dt)
+                vision_dt = 0.0
 
             if det.found and det.centroid_px is not None and mission.phase != MissionPhase.WAIT_START:
                 trail_px.append(det.centroid_px)
@@ -491,19 +708,34 @@ def main() -> None:
             )
 
             # Zero-latency handoff: start mission on the exact frame async takeoff finishes
-            if mission.phase == MissionPhase.WAIT_START and driver.is_flying:
+            if handover:
                 mission.start_mission()
 
             # Control step (pass unsmoothed clean bbox size for depth-plane hold)
             raw_wh = det.raw_wh_px if (det.found and not det.coasting) else None
-            step_out = mission.step(dt, det.centroid_px, laser_px, raw_wh_px=raw_wh)
+            step_out = mission.step(
+                dt,
+                det.centroid_px,
+                laser_px,
+                raw_wh_px=raw_wh if fresh_frame else None,
+                t_now=t_loop_start,
+                raw_px=det.raw_px if fresh_frame else None,
+                wall_gap_px=det.wall_gap_px if fresh_frame else None,
+            )
+            step_out["wall_gap_cm"] = mission.wall_gap_cm
             rc = step_out["rc"]
 
+            send_ms = math.nan
             if driver.is_flying and mission.phase not in (MissionPhase.WAIT_START, MissionPhase.LANDED):
                 driver.send_rc(*rc)
+                t_sent = time.perf_counter()
+                mission.mark_sent(t_sent)
+                send_ms = (t_sent - t_loop_start) * 1e3
 
             if step_out["should_land"]:
-                driver.land()
+                # Land in the background so that display and emergency key stay alive until touchdown
+                land_thread = threading.Thread(target=driver.land, daemon=True)
+                land_thread.start()
 
             drone_state = driver.get_state()
             hud = render_hud(
@@ -520,6 +752,7 @@ def main() -> None:
                 dry_run,
                 mode,
                 hud_scale=float(cfg["logging"].get("hud_scale", 1.0)),
+                history=records,
             )
 
             if save_raw:
@@ -570,6 +803,40 @@ def main() -> None:
                         "sim_depth_cm": drone_state.get("depth_cm", math.nan),
                         "bat": drone_state.get("bat", 0),
                         "h_cm": drone_state.get("h", 0),
+                        # Diagnostics (appended so that older analysis scripts keep working)
+                        "raw_x_cm": det.raw_px[0] * px2cm if det.raw_px else math.nan,
+                        "raw_y_cm": det.raw_px[1] * px2cm if det.raw_px else math.nan,
+                        "raw_w_px": raw_wh[0] if raw_wh else math.nan,
+                        "est_vx_cm_s": step_out.get("est_vx_cm_s", math.nan),
+                        "est_vz_cm_s": step_out.get("est_vz_cm_s", math.nan),
+                        "slip_cm_s": step_out.get("slip_cm_s", math.nan),
+                        "ff_x_cm_s": step_out.get("dbg", {}).get("x_ff", math.nan),
+                        "fb_x_cm_s": step_out.get("dbg", {}).get("x_fb", math.nan),
+                        "ff_z_cm_s": step_out.get("dbg", {}).get("z_ff", math.nan),
+                        "fb_z_cm_s": step_out.get("dbg", {}).get("z_fb", math.nan),
+                        "send_ms": send_ms,
+                        "loop_ms": (time.perf_counter() - t_loop_start) * 1e3,
+                        "fresh_frame": int(fresh_frame),
+                        "tof_cm": drone_state.get("tof", math.nan),
+                        "baro_m": drone_state.get("baro", math.nan),
+                        "tello_vgx": drone_state.get("vgx", math.nan),
+                        "tello_vgy": drone_state.get("vgy", math.nan),
+                        "tello_vgz": drone_state.get("vgz", math.nan),
+                        "tello_agx": drone_state.get("agx", math.nan),
+                        "tello_agy": drone_state.get("agy", math.nan),
+                        "tello_agz": drone_state.get("agz", math.nan),
+                        "tello_pitch": drone_state.get("pitch", math.nan),
+                        "tello_roll": drone_state.get("roll", math.nan),
+                        "tello_yaw": drone_state.get("yaw", math.nan),
+                        "tello_temp": drone_state.get("temph", math.nan),
+                        "takeoff_ok_s": drone_state.get("takeoff_ok_s", math.nan),
+                        "gain_x": step_out.get("dbg", {}).get("x_gain", math.nan),
+                        "gain_z": step_out.get("dbg", {}).get("z_gain", math.nan),
+                        "drift_x_cm_s": step_out.get("dbg", {}).get("x_drift", math.nan),
+                        "drift_z_cm_s": step_out.get("dbg", {}).get("z_drift", math.nan),
+                        "wall_gap_cm": math.nan if mission.wall_gap_cm is None else mission.wall_gap_cm,
+                        "laser_x_cm": laser_px[0] * px2cm if laser_px else math.nan,
+                        "laser_y_cm": laser_px[1] * px2cm if laser_px else math.nan,
                     }
                 )
 
@@ -585,9 +852,8 @@ def main() -> None:
                         save_run_config()
                         up_cm = int(cfg["drone"].get("initial_up_cm", 0))
                         t_start = time.perf_counter()
+                        tracker.note_static()
                         driver.takeoff_async(initial_up_cm=up_cm)
-                        if driver.is_flying:
-                            mission.start_mission()
                 else:
                     mission.force_next_phase()
             elif (
@@ -595,25 +861,25 @@ def main() -> None:
                 and mission.phase == MissionPhase.WAIT_START
                 and not getattr(driver, "takeoff_pending", False)
             ):
-                ffx, ffz, mxx, mxz = mission.set_speed_scale(mission.speed_scale - 0.10)
+                out = mission.set_speed_scale(mission.speed_scale - 0.10)
                 save_run_config()
-                print(f"[Speed] {int(round(mission.speed_scale*100))}% -> ff_x={ffx}, ff_z={ffz}, max_x={mxx}, max_z={mxz}")
+                print(f"[Speed] {_speed_text(mission, out)}")
             elif (
                 key in (ord("]"), ord("+"), ord("="))
                 and mission.phase == MissionPhase.WAIT_START
                 and not getattr(driver, "takeoff_pending", False)
             ):
-                ffx, ffz, mxx, mxz = mission.set_speed_scale(mission.speed_scale + 0.10)
+                out = mission.set_speed_scale(mission.speed_scale + 0.10)
                 save_run_config()
-                print(f"[Speed] {int(round(mission.speed_scale*100))}% -> ff_x={ffx}, ff_z={ffz}, max_x={mxx}, max_z={mxz}")
+                print(f"[Speed] {_speed_text(mission, out)}")
             elif (
                 key == ord("0")
                 and mission.phase == MissionPhase.WAIT_START
                 and not getattr(driver, "takeoff_pending", False)
             ):
-                ffx, ffz, mxx, mxz = mission.set_speed_scale(1.0)
+                out = mission.set_speed_scale(1.0)
                 save_run_config()
-                print(f"[Speed] Reset 100% -> ff_x={ffx}, ff_z={ffz}, max_x={mxx}, max_z={mxz}")
+                print(f"[Speed] Reset {_speed_text(mission, out)}")
             elif key in (ord("c"), ord("C")) and mission.phase == MissionPhase.WAIT_START and not getattr(driver, "takeoff_pending", False):
                 prev_scale = mission.speed_scale
                 if prev_scale != 1.0:
@@ -635,10 +901,12 @@ def main() -> None:
                     tracker = DroneVisionTracker(cfg)
                     for cf in cal_frames:
                         tracker.learn_background_frame(cf)
+                    laser_detector.learn(cal_frames)
                     ref = cal_res.ref if cal_res.ref is not None else extract_scene_reference(frame, cfg)
                     if isinstance(driver, SimulatedTelloDriver):
                         sx_px, sy_px = ref.waypoints_px[0]
                         driver.set_initial_position_cm(sx_px * px2cm, sy_px * px2cm)
+                        driver.set_scene(ref.waypoints_px * px2cm, frame.shape[0] * px2cm)
                     mission = MissionManager(cfg, ref, px2cm)
                     if prev_scale != 1.0:
                         mission.set_speed_scale(prev_scale)
@@ -654,33 +922,59 @@ def main() -> None:
                     mission.set_speed_scale(1.0)
                 tracker.reset_tracking()
                 tracker.learn_background_frame(frame)
+                laser_detector.learn([frame])
                 ref = extract_scene_reference(frame, cfg)
+                if isinstance(driver, SimulatedTelloDriver):
+                    driver.set_scene(ref.waypoints_px * px2cm, frame.shape[0] * px2cm)
                 mission = MissionManager(cfg, ref, px2cm)
                 if prev_scale != 1.0:
                     mission.set_speed_scale(prev_scale)
                 save_run_config()
                 print("[Init] 已重新學習背景並更新路徑參考。")
-            elif key in (ord("l"), ord("L")):
-                driver.land()
-                mission.trigger_land()
-                break
             elif key in (ord("e"), ord("E")):
                 driver.emergency()
                 mission.trigger_land()
                 break
-            elif key in (ord("q"), ord("Q"), 27):
-                if driver.is_flying:
-                    driver.land()
-                break
+            elif key in (ord("l"), ord("L"), ord("q"), ord("Q"), 27):
+                airborne = driver.is_flying or getattr(driver, "takeoff_pending", False)
+                if land_thread is None and (airborne or key in (ord("l"), ord("L"))):
+                    land_thread = threading.Thread(target=driver.land, daemon=True)
+                    land_thread.start()
+                if not airborne:
+                    if land_thread is not None:
+                        land_thread.join(timeout=2.0)
+                    break
+                mission.trigger_land()  # keep display and emergency key alive until touchdown
 
             if mission.phase == MissionPhase.LANDED:
-                print("[Mission] 任務完成並已降落！")
+                t_land = time.perf_counter()
+                while land_thread is not None and land_thread.is_alive() and time.perf_counter() - t_land < 12.5:
+                    if threaded_cam is not None:
+                        cam_seq, _, cam_frame = threaded_cam.wait_new(cam_seq)
+                    ok, frame = read_base_frame(cam_frame)
+                    if not ok or frame is None:
+                        break
+                    det = tracker.update(frame, loop_dt_target)
+                    hud = render_hud(
+                        frame, det, ref, step_out, trail_px, None, driver.get_state(), elapsed, fps_smooth, px2cm,
+                        dry_run, mode, hud_scale=float(cfg["logging"].get("hud_scale", 1.0)), history=records,
+                    )
+                    if hud_writer is not None:
+                        hud_writer.write(hud)
+                    if args.headless:
+                        continue
+                    cv2.imshow(win_name, hud)
+                    if (cv2.waitKey(1) & 0xFF) in (ord("e"), ord("E")):
+                        driver.emergency()
+                        break
+                print("[Mission] 已手動降落。" if not step_out["should_land"]
+                      else "[Mission] 任務未完成，已自動降落。" if step_out.get("failsafe") else "[Mission] 任務完成並已降落！")
                 time.sleep(0.2)
                 break
 
-            # Maintain loop rate
+            # Maintain loop rate (a live camera already paces the loop frame by frame)
             spent = time.perf_counter() - t_loop_start
-            if spent < loop_dt_target:
+            if threaded_cam is None and spent < loop_dt_target:
                 time.sleep(loop_dt_target - spent)
 
     except KeyboardInterrupt:
@@ -699,7 +993,14 @@ def main() -> None:
             cv2.destroyAllWindows()
 
     # Save telemetry logs (.csv & .mat for MATLAB analysis) + final effective config.yaml
+    if mission.predictive:
+        cfg["controller"]["predictive"]["speed_scale_used"] = mission.speed_scale
+    touchdown_s = float(getattr(driver, "touchdown_s", math.nan))
+    if math.isfinite(touchdown_s):
+        cfg["drone"]["touchdown_s"] = round(touchdown_s, 2)
     save_run_config()
+    if records:
+        _print_flight_summary(records, touchdown_s)
     print(f"[Log] 已儲存當次設定：{run_dir / 'config.yaml'}")
     if records:
         if bool(cfg["logging"].get("save_csv", True)):
@@ -712,6 +1013,7 @@ def main() -> None:
 
         if bool(cfg["logging"].get("save_mat", True)):
             mat_path = run_dir / "data.mat"
+            gains = cfg["controller"]["predictive"] if mission.predictive else cfg["controller"]["track_pid"]
             mat_dict = {
                 "mode": mode,
                 "dry_run": int(dry_run),
@@ -719,15 +1021,16 @@ def main() -> None:
                 "waypoints_px": ref.waypoints_px,
                 "waypoints_cm": ref.waypoints_px * px2cm,
                 "closed_loop": int(ref.closed_loop),
+                "path_tracker": "predictive" if mission.predictive else "legacy",
                 "bg_image_path": str(bg_path),
-                "kp_x": float(cfg["controller"]["track_pid"]["x"]["kp"]),
-                "ki_x": float(cfg["controller"]["track_pid"]["x"]["ki"]),
-                "kd_x": float(cfg["controller"]["track_pid"]["x"]["kd"]),
-                "tf_x": float(cfg["controller"]["track_pid"]["x"]["tf"]),
-                "kp_z": float(cfg["controller"]["track_pid"]["z"]["kp"]),
-                "ki_z": float(cfg["controller"]["track_pid"]["z"]["ki"]),
-                "kd_z": float(cfg["controller"]["track_pid"]["z"]["kd"]),
-                "tf_z": float(cfg["controller"]["track_pid"]["z"]["tf"]),
+                "kp_x": float(gains["x"]["kp"]),
+                "ki_x": float(gains["x"]["ki"]),
+                "kd_x": float(gains["x"]["kd"]),
+                "tf_x": float(gains["x"].get("tf", 0.0)),
+                "kp_z": float(gains["z"]["kp"]),
+                "ki_z": float(gains["z"]["ki"]),
+                "kd_z": float(gains["z"]["kd"]),
+                "tf_z": float(gains["z"].get("tf", 0.0)),
             }
             for k in records[0].keys():
                 if k == "phase":

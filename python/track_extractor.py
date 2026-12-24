@@ -579,6 +579,33 @@ def _estimate_circle_params_if_circular(wps: np.ndarray) -> Optional[Tuple[float
     return None
 
 
+Box = Tuple[int, int, int, int]
+# Theme 2 board: centre of each part relative to the bounding box of the red track (from the project hand-out)
+BOARD_B, BOARD_C, BOARD_OBSTACLE = (-0.14, 0.05), (-0.58, 0.81), (-0.26, 0.22)
+
+
+def pick_board_part(boxes: List[Box], red_bbox: Box, rel: Tuple[float, float]) -> Optional[Box]:
+    """Box closest to the place where the hand-out puts this part next to the red track (None if nothing is near it)."""
+    x, y, w, h = red_bbox
+    ex, ey = x + rel[0] * w, y + rel[1] * h
+    dist = lambda b: float(np.hypot(b[0] + 0.5 * b[2] - ex, b[1] + 0.5 * b[3] - ey))
+    best = min(boxes, key=dist, default=None)
+    return best if best is not None and dist(best) <= 0.20 * h else None
+
+
+def parts_of_board(boxes: List[Box], red_bbox: Box) -> List[Box]:
+    """Keep boxes left of the red track within one board width: R422 has two Theme 2 boards side by side."""
+    x, _, w, _ = red_bbox
+    return [b for b in boxes if -1.2 * w <= b[0] + 0.5 * b[2] - x <= 0.35 * w]
+
+
+def track_choice_score(area: float, bbox: Box, frame_w: int) -> float:
+    """Which red track is meant if several are visible: large, near the image centre and not cut off by the frame."""
+    x, _, w, _ = bbox
+    cut = x <= 2 or x + w >= frame_w - 2
+    return area * (0.4 if cut else 1.0) * (1.0 - 0.35 * abs(x + 0.5 * w - 0.5 * frame_w) / max(1.0, 0.5 * frame_w))
+
+
 def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneReference:
     """Extract reference trajectory and Theme 2 zones from background frame.
 
@@ -665,18 +692,26 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
     blue_mask = cv2.inRange(hsv, np.array(tcfg["blue_hsv_low"], np.uint8), np.array(tcfg["blue_hsv_high"], np.uint8))
     blue_mask = cv2.morphologyEx(blue_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     blue_cnts, _ = cv2.findContours(blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    blue_boxes = []
     min_blue = int(tcfg.get("blue_min_area_px", 200))
-    for c in blue_cnts:
-        if cv2.contourArea(c) >= min_blue:
-            bx, by, bw, bh = cv2.boundingRect(c)
-            blue_boxes.append(((bx + bw * 0.5, by + bh * 0.5), (bx, by, bw, bh)))
+    blue_boxes = [cv2.boundingRect(c) for c in blue_cnts if cv2.contourArea(c) >= min_blue]
 
-    blue_boxes.sort(key=lambda item: item[0][1])  # top to bottom
-    zone_b_px = blue_boxes[0][0] if len(blue_boxes) >= 1 else None
-    zone_b_bbox = blue_boxes[0][1] if len(blue_boxes) >= 1 else None
-    zone_c_px = blue_boxes[-1][0] if len(blue_boxes) >= 2 else None
-    zone_c_bbox = blue_boxes[-1][1] if len(blue_boxes) >= 2 else None
+    # Red component of the open track; the blue squares and the obstacle must belong to the same board
+    main_cnt = max(
+        (c for c in contours if cv2.contourArea(c) >= min_track_area),
+        key=lambda c: track_choice_score(cv2.contourArea(c), cv2.boundingRect(c), w_img),
+        default=None,
+    )
+    red_box = cv2.boundingRect(main_cnt) if main_cnt is not None else None
+    if red_box is not None:
+        blue_boxes = parts_of_board(blue_boxes, red_box)
+    blue_boxes.sort(key=lambda b: b[1] + 0.5 * b[3])  # top to bottom
+    zone_b_bbox = blue_boxes[0] if len(blue_boxes) >= 1 else None
+    zone_c_bbox = blue_boxes[-1] if len(blue_boxes) >= 2 else None
+    if red_box is not None:
+        zone_b_bbox = pick_board_part(blue_boxes, red_box, BOARD_B) or zone_b_bbox
+        zone_c_bbox = pick_board_part(blue_boxes, red_box, BOARD_C) or zone_c_bbox
+    centre = lambda b: None if b is None else (b[0] + b[2] * 0.5, b[1] + b[3] * 0.5)
+    zone_b_px, zone_c_px = centre(zone_b_bbox), centre(zone_c_bbox)
 
     # Black obstacle detection (for visualization)
     black_mask = cv2.inRange(
@@ -688,16 +723,10 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
     obs_bbox = None
     min_blk = int(tcfg.get("black_min_area_px", 500))
     blk_valid = [c for c in black_cnts if cv2.contourArea(c) >= min_blk]
-    if blk_valid:
-        obs_cnt = max(blk_valid, key=cv2.contourArea)
-        obs_bbox = cv2.boundingRect(obs_cnt)
-
-    # Largest red component for open track
-    main_cnt = None
-    if contours:
-        valid = [c for c in contours if cv2.contourArea(c) >= min_track_area]
-        if valid:
-            main_cnt = max(valid, key=cv2.contourArea)
+    if red_box is not None:
+        obs_bbox = pick_board_part([cv2.boundingRect(c) for c in blk_valid], red_box, BOARD_OBSTACLE)
+    if obs_bbox is None and blk_valid:
+        obs_bbox = cv2.boundingRect(max(blk_valid, key=cv2.contourArea))
 
     if main_cnt is not None:
         comp_mask = np.zeros_like(red_mask)
@@ -785,21 +814,40 @@ class LaserSpotDetector:
         self.ema_alpha = float(lcfg.get("ema_alpha", 0.65))
         self.ignore_r = float(lcfg.get("ignore_drone_radius_px", 35.0))
         self.smooth_pos: Optional[np.ndarray] = None
+        self.min_v_map: Optional[np.ndarray] = None  # brightness a spot needs at every pixel, see learn()
+
+    def _color_mask(self, hsv: np.ndarray, widen: Tuple[int, int, int] = (0, 0, 0)) -> np.ndarray:
+        """Pixels with the colour of the laser; widen = extra room for (hue, saturation, value)."""
+        mask = np.zeros(hsv.shape[:2], np.uint8)
+        for low, high in (
+            [(self.green_low, self.green_high)] if self.color == "green"
+            else [(self.red_low1, self.red_high1), (self.red_low2, self.red_high2)]
+        ):
+            a = np.maximum(low.astype(int) - widen, 0).astype(np.uint8)
+            b = np.minimum(high.astype(int) + (widen[0], 0, 0), 255).astype(np.uint8)
+            mask |= cv2.inRange(hsv, a, b)
+        return mask
+
+    def learn(self, frames_bgr: List[np.ndarray]) -> None:
+        """Remember what looks like a laser spot before take-off (red track, edges of the blue squares).
+
+        A spot on such a place must be clearly brighter than the background; everywhere else nothing changes.
+        """
+        hsv = cv2.cvtColor(np.median(np.stack(frames_bgr[-15:]), axis=0).astype(np.uint8), cv2.COLOR_BGR2HSV)
+        like = cv2.dilate(self._color_mask(hsv, (8, 14, 60)), np.ones((7, 7), np.uint8)) > 0
+        v = cv2.dilate(hsv[:, :, 2], np.ones((5, 5), np.uint8)).astype(np.float32)
+        self.min_v_map = np.where(like, np.clip(1.15 * v + 15.0, self.min_v + 25.0, 250.0), float(self.min_v))
 
     def detect(
         self, frame_bgr: np.ndarray, drone_px: Optional[Tuple[float, float]] = None
     ) -> Optional[Tuple[float, float]]:
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        if self.color == "green":
-            mask = cv2.inRange(hsv, self.green_low, self.green_high)
-        else:
-            m1 = cv2.inRange(hsv, self.red_low1, self.red_high1)
-            m2 = cv2.inRange(hsv, self.red_low2, self.red_high2)
-            mask = cv2.bitwise_or(m1, m2)
+        mask = self._color_mask(hsv)
 
         # Require bright spot core
         v_chan = hsv[:, :, 2]
-        mask[v_chan < self.min_v] = 0
+        known = self.min_v_map is not None and self.min_v_map.shape == v_chan.shape
+        mask[v_chan < (self.min_v_map if known else self.min_v)] = 0
 
         if drone_px is not None and self.ignore_r > 0:
             cv2.circle(mask, (int(round(drone_px[0])), int(round(drone_px[1]))), int(self.ignore_r), 0, -1)

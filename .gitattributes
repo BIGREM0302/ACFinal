@@ -1,0 +1,4 @@
+# Windows batch and settings files must keep CRLF, also after switching branches (core.autocrlf=input)
+*.bat text eol=crlf
+config.yaml text eol=crlf
+config.backup.yaml text eol=crlf
