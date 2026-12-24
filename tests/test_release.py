@@ -1,4 +1,4 @@
-"""Offline checks for the shared launcher and two independent calibrations."""
+"""Offline checks for the shared launcher and independent calibrations."""
 import contextlib
 import io
 from pathlib import Path
@@ -17,7 +17,7 @@ from main import parse_args
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_only_four_profiles(self):
+    def test_circle_and_square_profiles(self):
         self.assertEqual(ROLES, {"circle": {"official": "R10", "backup": "R8"},
                                  "square": {"official": "S16", "backup": "S18"}})
         for shape, profiles in ROLES.items():
@@ -36,6 +36,26 @@ class ReleaseTests(unittest.TestCase):
             apply_trial(load_config(), "S16")
         with self.assertRaises(ValueError):
             apply_square_trial(load_config("square.yaml"), "S19")
+
+    def test_laser_commands_and_shared_session(self):
+        from field_profile import LASER_PROFILES
+        self.assertEqual(LASER_PROFILES, {"official": "L63", "backup": "L65"})
+        for role in LASER_PROFILES:
+            for mode in ("SIM", "LIVE"):
+                self.assertEqual(command_for(f"{mode} {role}", "batch", "laser")[3:],
+                                 ["laser/flight.py", mode, role, "batch"])
+        for bad in ("LIVE L63", "LIVE L61", "SIM L65", "LIVE", "3", "4", "5"):
+            self.assertIsNone(command_for(bad, "batch", "laser"))
+        self.assertEqual(command_for("1", "id", "laser")[3:], ["laser/flight.py", "ALIGN"])
+        self.assertEqual(command_for("2", "id", "laser")[3:], ["laser/pad_survey.py"])
+        self.assertEqual(command_for("6", "id", "laser")[3:], ["python/ground_check.py"])
+        inputs = ["T", "SIM backup", "C", "SIM official", "T", "Q"]
+        with patch("builtins.input", side_effect=inputs), patch("field_session.subprocess.run") as run:
+            run.return_value.returncode = 0
+            with contextlib.redirect_stdout(io.StringIO()):
+                menu()
+        first, second = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(first[-1], parse_args(second[4:]).session_id)
 
     def test_interactive_switch_never_starts_a_run_implicitly(self):
         inputs = ["LIVE official", "S", "C", "SIM backup", "S", "SIM official", "Q"]

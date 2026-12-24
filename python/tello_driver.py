@@ -180,6 +180,11 @@ class TelloUDPDriver(BaseDroneDriver):
                         self.early_lap.state(stamp,parsed)
                     with self._state_lock:
                         self._state.update(parsed)
+                        # A new height-only packet must not refresh the age of
+                        # an older range. Keep the original time for diagnostics.
+                        if "tof" in parsed and peer[0] == self.ip:
+                            self._state["tof_sample"] = (stamp, parsed["tof"],
+                                                        parsed.get("pitch"), parsed.get("roll"))
                         self._last_state_time = time.monotonic()
                         self._state["connected"] = True
             except socket.timeout:

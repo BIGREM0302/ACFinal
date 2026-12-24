@@ -34,6 +34,8 @@ def feedback(r):
             return "C SEEN  |  LASER OFF"
         if not r.guide.path:
             return "LIGHT B FIRST"
+        # Don't flash a retrace request while the next real spot can still
+        # confirm a continuous descent. No unconfirmed point drives the race.
         if r.guide.status!="FOLLOW":
             return "RETURN TO LAST DOT"
         return "GO  |  Trace to C"
@@ -61,7 +63,11 @@ def render(frame,r,m,mode,t,state,started,hz,notice=None):
         label(view,name,u+28,v+6,YELLOW,.65,2)
         cv.drawMarker(view,pt(c.pixels(q)),CYAN,cv.MARKER_CROSS,15,2)
     if not started:
-        u,v=pt(c.floor_target)
+        if r.marker:
+            cv.drawMarker(view,pt(r.marker.uv),GREEN,cv.MARKER_CROSS,24,2)
+        else:
+            cv.drawMarker(view,pt(c.pixels(c.D,c.deck_depth)),YELLOW,cv.MARKER_CROSS,24,2)
+        u,v=pt(r.placement_target)
         cv.drawMarker(view,(u,v),YELLOW,cv.MARKER_CROSS,32,2)
         label(view,"A",u+20,v,YELLOW,.65,2)
         cv.line(view,(u,v-55),(u,len(view)-1),YELLOW,1)
@@ -102,12 +108,37 @@ def render(frame,r,m,mode,t,state,started,hz,notice=None):
     if not started and mode=="LIVE":
         text="Check A manually"
         if r.placement is not None:
-            dx=round(r.placement[0]-c.floor_target[0])
+            dx=round(r.placement[0]-r.placement_target[0])
             cue="LEFT" if dx>4 else "RIGHT" if dx< -4 else "CENTER"
-            text=f"A {dx:+.0f}px   {cue} (image)"
+            u,v=r.placement
+            text=f"A {cue}   u {u:.1f}  v {v:.1f}"
         label(out,text,x,519,YELLOW)
-    label(out,"Yellow +  launch / last light",x,557,YELLOW)
-    label(out,"Cyan x   predicted aim",x,590,CYAN)
+    if not started:
+        msg=(f"H LOCK  dx {r.D[0]-c.D[0]:+.1f}  depth {r.deck_depth-c.deck_depth:+.1f} cm"
+             if r.marker else "H NOT FOUND | using nominal D")
+        label(out,msg,x,557,GREEN if r.marker else YELLOW,.54,2)
+    elif r.pad.log.axis_y is not None:
+        q=r.pad.log
+        label(out,f"Y {q.axis_y:+.1f}  drift {q.axis_bias:+.1f}  RC {r.rc[1]:+d}",x,557,CYAN,.53,1)
+    else:
+        label(out,"Yellow +  launch / last light",x,557,YELLOW)
+    if not started and r.body_in_background:
+        label(out,"Parked at A? OK. Else Q to redo B",x,590,YELLOW,.56,1)
+    else:
+        label(out,"Cyan x   predicted aim",x,590,CYAN)
+    if not started:
+        msg=r.pad.status if r.pad.ready else "PAD BASE | "+r.pad.status
+        label(out,msg,x,620,GREEN if r.pad.ready else (40,95,255),.47,1)
+        info=getattr(c,'board_lock',{})
+        if info.get("applied"):
+            label(out,f"Board shift {info['dx']:+.1f} / {info['dy']:+.1f} px",x,478,CYAN,.52,1)
+        elif info.get("reason"):
+            label(out,info["reason"],x,478,YELLOW,.50,1)
+    elif r.phase in ("ALIGN","GUIDE"):
+        q=r.pad.log
+        if q.pad_raw_y is not None:
+            gy="--" if q.pad_active_y is None else f"{q.pad_active_y:+.1f}"
+            label(out,f"Y {q.pad_raw_y:+.1f}  guard {gy}  w {q.pad_weight:.2f}",x,620,CYAN,.55)
     label(out,"L land   Q / ESC land & exit",x,648,YELLOW)
     label(out,"E emergency motor cut",x,683,(104,116,255))
     return out

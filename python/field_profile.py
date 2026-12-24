@@ -1,9 +1,10 @@
-"""Frozen R423 circle and square profiles and camera measurements shared by SIM and LIVE."""
+"""Frozen R423 course profiles and camera measurements shared by SIM and LIVE."""
 import cv2
 import numpy as np
 
 PROFILES = {"official": "R10", "backup": "R8"}
 SQUARE_PROFILES = {"official": "S16", "backup": "S18"}
+LASER_PROFILES = {"official": "L63", "backup": "L65"}
 ROLES = {"circle": PROFILES, "square": SQUARE_PROFILES}
 CONFIGS = {"circle": "config.yaml", "square": "square.yaml"}
 HANDOFF_DELAY_S = 2.9

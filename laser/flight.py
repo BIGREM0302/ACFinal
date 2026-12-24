@@ -14,13 +14,15 @@ from course import ROOT,CAL,setup,Course,Sensor
 from capture import select
 from config_loader import open_camera_capture
 from camera_health import capture_details
-from race import Race,PROFILES
+from platform_marker import PadLight
+from race import Race, PROFILES, launch_observer
+from field_profile import LASER_PROFILES, draw_field_drone
+from pad_control import COLUMNS
+import pad_survey
 from display import WIN,render,show,label,YELLOW,feedback
 from main import AsyncVideoWriter,ThreadedCamera,on_ground
-from field_profile import draw_field_drone
 from tello_driver import TelloUDPDriver
-from early_lap import EarlyLap
-from bench import advance,init_sim,touchdown
+from simulation import advance, demo, FieldModel, touchdown
 
 EXIT=(27,ord("q"))
 clock=time.perf_counter
@@ -28,6 +30,21 @@ clock=time.perf_counter
 
 def save_yaml(file,data):
     file.write_text(yaml.safe_dump(data,allow_unicode=True,sort_keys=False),encoding="utf8")
+
+
+def prepare_scene(cfg,cal,bg,folder):
+    """Keep rejected B frames as evidence. Never substitute an earlier scene."""
+    try:
+        return pad_survey.prepare(cfg,cal,bg)
+    except ValueError as exc:
+        saved=cv.imwrite(str(folder/"rejected_bg.png"),bg)
+        _,registration=pad_survey.register(cal,bg,pad_survey.REF)
+        info=dict(error=str(exc),board_lock=registration,background_saved=bool(saved))
+        (folder/"preflight_error.json").write_text(json.dumps(info,indent=2),encoding="utf8")
+        print("Before takeoff:",exc)
+        print("Board registration:",registration)
+        print("Clear the scene and retry B. If repeated, check T 1 then 2. Diagnostics:",folder)
+        return None
 
 
 def announce(msg):
@@ -99,8 +116,8 @@ def background(camera,cal,cfg):
             raise ValueError("Camera size changed. Repeat ALIGN.")
         roi=frame[y:y+h,x:x+w]
         preview=roi.copy()
-        label(preview,"Remove Tello + laser OFF before B",8,35,YELLOW,.68,2)
-        label(preview,"B learn background   |   Place Tello at WAIT   |   Q exit",8,65,YELLOW,.58,2)
+        label(preview,"Laser OFF, H visible, operator out of view",8,35,YELLOW,.65,2)
+        label(preview,"B capture  |  SIM empty  |  LIVE parked at A OK  |  Q exit",8,65,YELLOW,.56,2)
         key=show(preview)
         if key in EXIT:
             return None
@@ -129,12 +146,14 @@ class Recorder:
            "x z depth_est goal_x goal_z light_x light_z peak guide points cursor rc_a rc_b rc_c rc_d "
            "red_error gap width_mode vx vz pred_x pred_z landing bat tof h pitch roll yaw vgx vgy vgz "
             "state_age_ms rc_send_errors rc_gap_ms takeoff_result sim_x sim_z sim_depth "
-            "ascent_ref_px deck_ref_px deck_width_error_px tof_surface_proxy_cm dock_lead_px fast_descent "
-            "dock_rate_px_s dock_trim_rc dock_back_limit dock_reserve_rc guide_buffered").split())
+            "ascent_ref_px deck_ref_px deck_width_error_px tof_surface_proxy_cm fast_descent "
+            "dock_back_limit guide_buffered deck_target_x deck_target_depth deck_error_cm c_approach "
+            "ascent_sample_px handoff_claimed launch_u launch_v transit "
+            "post_u post_v post_span post_guard_px post_guard_quality").split()+list(COLUMNS))
         self.t0=clock()
         self.rows=[]
 
-    def write(self,raw,hud,t,captured,r,m,d,landing=False):
+    def write(self,raw,hud,t,captured,r,m,d,landing=False,post=None):
         s=d.get_state()
         now=clock()
         pos=r.pos if not landing else None
@@ -151,8 +170,12 @@ class Recorder:
             d.takeoff_result,*[getattr(d,k,None) for k in ("x_cm","y_cm","depth_cm")],
             r.ascent_width,r.deck_ref,m[1]-r.deck_ref if m[1] else None,
             -pos[1]-s["tof"] if good and 0<s.get("tof",0)<300 else None,
-            r.dock_lead if not landing else 0.,int(bool(good and r.fast_descent(pos))),
-            r.dock.rate,r.dock.trim,r.dock.back_limit,r.dock.reserve,r.buffered])
+            int(bool(good and r.fast_descent(pos))),r.axis.back_limit,r.buffered,
+            r.D[0],r.deck_depth,r.c.distance-r.deck_depth if good else None,
+            int(r.approach and not landing),r.depth.ascent_ref,int(d.early_lap.claimed_at is not None),
+            *numbers(r.placement if t==0 and not landing else None),int(good and r.transit),
+            *(post or (None,)*5),
+            *[getattr(r.pad.log,k) if good else None for k in COLUMNS]])
         if t>0 and not landing:
             self.rows.append((t,err,-pos[1] if good else None,r.c.gap(pos) if good else None))
 
@@ -160,10 +183,16 @@ class Recorder:
         self.raw.release()
         self.hud.release()
         self.csv.close()
-        out.update(events=r.events,trail_raw=[q.tolist() for q in r.guide.raw],
+        out.update(guide_rejoins=r.guide.rejoins,marker=asdict(r.marker) if r.marker else None,
+                   marker_used=bool(r.marker),deck_right_cm=r.D[0],
+                   depth_mode="observer",
+                   coarse_lock=bool(r.c.marker),dense_lock=bool(r.c.refined_marker),
+                   handoff_eligible_s=r.tune.handoff_s,placement_target_px=r.placement_target.tolist(),
+                   deck_depth_cm=r.deck_depth,events=r.events,trail_raw=[q.tolist() for q in r.guide.raw],
                    trail_aim=[q.tolist() for q in r.guide.path],deck_ref_px=r.deck_ref,
                    ascent_ref_px=r.ascent_width)
-        # Time-weighted estimate; no credit for missing observations.
+        out.update(pad_status=r.pad.status,pad_calibration=r.pad.reference,
+                   pad_frames=r.pad.uses,guard_frames=r.pad.matches)
         valid=[x for x in self.rows if x[1] is not None]
         if valid:
             out["min_guard_gap_est_cm"]=min(x[3] for x in valid)
@@ -183,7 +212,7 @@ class Recorder:
         (self.folder/"summary.json").write_text(json.dumps(out,indent=2,default=float),encoding="utf8")
 
 
-def landing(driver,r,rec,cam,start,out):
+def landing(driver,r,rec,cam,start,out,sensor=None):
     """Keep L/E available even while waiting for the SDK reply."""
     r.rc=(0,0,0,0)
     out["land_attempts"]=[]
@@ -196,6 +225,7 @@ def landing(driver,r,rec,cam,start,out):
     worker.start()
     last=clock()
     previous=0.
+    light=PadLight()
     try:
         while True:
             ok,frame=cam.read()
@@ -217,7 +247,21 @@ def landing(driver,r,rec,cam,start,out):
             key=show(hud)
             if ok and cam.read_at!=previous:
                 previous=cam.read_at
-                rec.write(frame,hud,now-start,previous,r,(None,None,False,None,0),driver,True)
+                post=None
+                if sensor is not None and now-start-out["land_request_s"]<2.3:
+                    # Passive data only. Do not advance the controller or send RC.
+                    try:
+                        uv,width,valid,_,_=sensor.read(frame,1/30,False)
+                        if valid and uv is not None:
+                            g,score=(pad_survey.guards(r.pad.data[1],pad_survey.patch(frame,uv))
+                                     if r.pad.ready else (None,None))
+                            post=(*uv,width,r.c.front_span(uv,g),score)
+                    except (cv.error,ValueError,ArithmeticError,IndexError) as exc:
+                        # A failed optional measurement must not interrupt the LAND UI.
+                        out["post_measurement_error"]=str(exc)
+                        sensor=None
+                rec.write(frame,hud,now-start,previous,r,(None,None,False,None,0),driver,True,post)
+                light.observe(previous-start,frame,r.marker)
             if key==ord("e"):
                 driver.emergency()
                 out["reason"]="emergency_during_land"
@@ -237,11 +281,14 @@ def landing(driver,r,rec,cam,start,out):
             time.sleep(.012)
     finally:
         worker.join()
+        out.update(pad_flash_s=light.flash,pad_light_s=light.confirmed)
 
 
 def race_loop(cfg,cal,course,bg,live,code,driver,cam,rec,out):
     r=Race(cfg,course,code)
+    r.body_in_background=bool(out.get("body_candidate_in_background"))
     sensor=Sensor(cfg,course,bg)
+    model=FieldModel(r) if not live and r.pad.ready else None
     mode="LIVE" if live else "SIM"
     prev=0.
     last_rc=0.
@@ -268,11 +315,14 @@ def race_loop(cfg,cal,course,bg,live,code,driver,cam,rec,out):
                     r.placement=course.launch_center(frame) if live else None
                     if r.placement is not None:
                         out["last_placement_px"]=r.placement
-                        out["placement_target_px"]=course.floor_target.tolist()
+                        out["placement_target_px"]=r.placement_target.tolist()
                 else:
                     m=sensor.read(frame,dt,not r.started)
                     old=feedback(r)
-                    r.update(t,dt,driver,stamp if live else driver.last_t,m)
+                    obs=None
+                    if model and r.phase in ("GUIDE","ALIGN"):
+                        _,obs=model.sample(driver,course,t,m[1],r.pad.reference["guard_px"])
+                    r.update(t,dt,driver,stamp if live else driver.last_t,m,frame=frame,observation=obs)
                     if driver.is_flying and not r.land:
                         driver.send_rc(*r.rc)
                         last_rc=clock()
@@ -300,10 +350,10 @@ def race_loop(cfg,cal,course,bg,live,code,driver,cam,rec,out):
                 if start is not None:
                     out["land_request_s"]=clock()-start
                     if live:
-                        landing(driver,r,rec,cam,start,out)
+                        landing(driver,r,rec,cam,start,out,sensor)
                     else:
                         if r.land:
-                            extra,dx,dy=touchdown(driver,course)
+                            extra,dx,dy=touchdown(driver,course,r.marker)
                             out.update(sim_touchdown_est_s=t+extra,dx_cm=dx,depth_error_cm=dy,
                                        whole_deck_est=bool(max(abs(dx),abs(dy))+course.guard<=course.deck_half))
                         driver.land()
@@ -319,19 +369,28 @@ def race_loop(cfg,cal,course,bg,live,code,driver,cam,rec,out):
             driver.land()
         rec.close(r,out)
         print({k:v for k,v in out.items() if not k.startswith("trail")})
+        if out.get("reason")=="after_C":
+            red=out.get("red_rmse_est_cm")
+            value=f"{red:.2f} cm" if red is not None else "unknown"
+            release="timeout" if r.events.get("alignment_timeout") else "aligned"
+            print(f"{mode} {code} | SPACE to LAND request {out['land_request_s']:.2f} s"
+                  f" | red RMSE estimate {value} | ALIGN {release}"
+                  " | verify full landing separately.",flush=True)
 
 
-def run(mode,code,session):
+def run(mode,profile,session):
     live=mode=="LIVE"
+    code=LASER_PROFILES[profile]
     cfg=setup(live)
     if not CAL.exists():
         raise ValueError("First run 1 for ALIGN in the Laser menu.")
     cal=yaml.safe_load(CAL.read_text(encoding="utf8"))
     cfg["camera"].update(index=cal["index"],roi=cal["calibration"]["roi"])
-    cfg["project"].update(trial=code,session_id=session,launch_edge="below_A")
+    cfg["project"].update(trial=code,role=profile,session_id=session,launch_edge="below_A")
+    cfg["project"]["early_after_send_s"]=PROFILES[code].handoff_s
     cfg["profile"]=asdict(PROFILES[code])
     stamp=datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    folder=ROOT/"logs"/f"{stamp}_{code}_{mode.lower()}"
+    folder=ROOT.parent/"logs"/f"{stamp}_laser_{profile}_{code}_{mode.lower()}"
     folder.mkdir(parents=True)
     print("Saving",folder)
     cap=open_camera_capture(cal["index"],cfg,preflight=True)
@@ -344,13 +403,25 @@ def run(mode,code,session):
         bg=background(cap,cal,cfg)
         if bg is None:
             return
-        c=Course(cfg,cal["calibration"],bg)
+        prepared=prepare_scene(cfg,cal,bg,folder)
+        if prepared is None:
+            return
+        c,aligned=prepared
+        cfg.update(alignment=aligned,original_alignment=cal,board_lock=c.board_lock,
+                   marker_check=c.marker_check)
+        save_yaml(folder/"config.yaml",cfg)
+        print("Board registration:",c.board_lock,"H:",c.marker_check)
         print(f"B top {c.margin:.1f} px   floor {c.floor_margin:.1f} px")
+        print(c.pad_status)
+        if c.pad_ref:
+            pad_survey.write_reference(*c.pad_ref,path=folder/"pad_used.npz")
+        else:
+            print("PAD BASE | no valid T2. Q then 1 / 2 to recalibrate.")
         if live:
             d=TelloUDPDriver(cfg)
-            d.early_lap=EarlyLap("S16")
+            d.early_lap=launch_observer(code)
         else:
-            d=init_sim(cfg,c)
+            d=demo(cfg,c,code)
         cam=ThreadedCamera(cap)
         if not d.connect():
             raise RuntimeError("No SDK link. Check Tello Wi-Fi.")
@@ -358,7 +429,8 @@ def run(mode,code,session):
         if live and bat<cfg["drone"]["min_battery_pct"]:
             raise RuntimeError(f"Preflight battery {bat}%")
         rec=Recorder(folder,bg)
-        out=dict(mode=mode,code=code,session_id=session,reason="preflight")
+        out=dict(mode=mode,role=profile,code=code,session_id=session,reason="preflight",
+                 board_lock=getattr(c,"board_lock",None),marker_check=c.marker_check)
         if live:
             out["body_candidate_in_background"]=c.launch_center(bg) is not None
         if not rec.raw.writer.isOpened() or not rec.hud.writer.isOpened():
@@ -389,12 +461,12 @@ def run(mode,code,session):
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("mode",choices=["SIM","LIVE","ALIGN"])
-    p.add_argument("code",nargs="?",choices=PROFILES)
+    p.add_argument("profile",nargs="?",choices=LASER_PROFILES)
     p.add_argument("session",nargs="?")
     a=p.parse_args()
     if a.mode=="ALIGN":
         align()
-    elif not a.code or not a.session:
-        p.error("Use ACFinal.cmd > T > SIM L15 or LIVE L15.")
+    elif not a.profile or not a.session:
+        p.error("Use ACFinal.cmd > T > SIM official or LIVE backup.")
     else:
-        run(a.mode,a.code,a.session)
+        run(a.mode,a.profile,a.session)

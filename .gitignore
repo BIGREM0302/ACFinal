@@ -2,6 +2,8 @@
 /logs/
 /laser/logs/
 /laser/sim_results/
+/laser/pad_reference.npz
+/laser/pad_reference.tmp
 /laser/alignment.yaml
 *.avi
 /latest_exp/

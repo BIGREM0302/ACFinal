@@ -6,6 +6,7 @@ from capture import ROOT, settings
 from square_geometry import SquareGeometry
 from field_profile import apply_square_trial, field_span
 from vision_tracker import calibrated_tracker
+from platform_marker import locate as locate_marker
 
 BASE = ROOT.parent
 CAL = ROOT / "alignment.yaml"
@@ -75,11 +76,19 @@ class Course(SquareGeometry):
         self.D = np.array([self.C[0]+g["platform_offset_from_C_x"],-g["platform_height"]])
         self.deck_depth = self.board_cm-g["platform_board"]
         self.deck_half = min(g["platform_width"],g["platform_depth"])/2
+        self.marker = locate_marker(self, bg)
+        self.marker_check = {}
+        self.refined_marker = locate_marker(self, bg, dense=True,diagnostic=self.marker_check)
         rows,cols = np.nonzero((r>green+35)&(r>b+27))
         xx,zz = self.ray(np.c_[cols,rows]).T
         stripe = xx[(abs(xx-s["A_x"])<14)&(zz < -35)&(zz > -70)]
-        if len(stripe)<500 or abs(np.median(stripe)-s["A_x"])>4:
-            raise ValueError("A not visible. Check ALIGN.")
+        offset=float(np.median(stripe)-s["A_x"]) if len(stripe) else None
+        if len(stripe)<500 or abs(offset)>4:
+            if len(stripe)<500:
+                reason=f"too few red pixels ({len(stripe)} < 500)"
+            else:
+                reason=f"red centre offset {offset:+.3f} cm exceeds +/-4 cm ({len(stripe)} pixels)"
+            raise ValueError(f"A alignment failed: {reason}. Check A and board registration.")
         self.start_x = float(np.median(stripe))
         z1 = -g["first_turn_height"]
         xm = self.start_x-g["left_length"]

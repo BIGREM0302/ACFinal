@@ -6,9 +6,10 @@ from course import Course, setup
 from capture import geometry
 
 
-def scene():
+def scene(day=False, shift=None):
     cfg = setup()
-    cal = geometry(cfg, [[415,44],[841,44],[849,644],[420,651]], 1280, 720)
+    points = [[425,75],[820,72],[821,629],[425,627]] if day else [[415,44],[841,44],[849,644],[420,651]]
+    cal = geometry(cfg, points, 1280, 720)
     x,y,w,h = cal["roi"]
     bg = np.full((h,w,3), 155, np.uint8)
 
@@ -27,6 +28,14 @@ def scene():
     box(-39.5,225,-19.5,245,(185,72,43))
     box(-83,56,-63,76,(185,72,43))
     box(-65.5,185,-15.5,205,(34,35,38))
+    if shift is not None:
+        c = Course(cfg,cal,bg)
+        dx,dy = shift
+        uv = tuple(np.rint(c.pixels(c.D+[dx,0.],c.deck_depth+dy)).astype(int))
+        cv.ellipse(bg,uv,(26,7),0,0,360,(36,36,36),2,cv.LINE_AA)
+        for yy in (-3,3):
+            cv.line(bg,(uv[0]-12,uv[1]+yy),(uv[0]+12,uv[1]+yy),(50,50,50),1)
+        cv.line(bg,(uv[0],uv[1]-3),(uv[0],uv[1]+3),(50,50,50),2)
     return cfg,Course(cfg,cal,bg),bg,cal
 
 
