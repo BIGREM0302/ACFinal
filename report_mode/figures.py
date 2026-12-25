@@ -910,14 +910,16 @@ def fig_parity() -> None:
 
 def loop_row(name: str, exp: str, axis: str, titles: Sequence[str], said: Callable[[Dict[str, Any], List[Dict[str, Any]], np.ndarray], str],
              size_in: Tuple[float, float]) -> None:
-    """One panel per test of A8 / A9: measured (before it has been flown: complete simulation) over the step of the identified model."""
+    """One panel per test of A8 / A9: measured over the step of the identified model. Before the first flight all panels are the
+    complete simulation, so that measured and simulated numbers are never compared with each other."""
     spec = yaml.safe_load((HERE / "hover_tests.yaml").read_text(encoding="utf-8"))[exp]
     size, t_end = float(spec[f"{axis}_step_cm"]), float(spec[f"{axis}_hold_s"])
     gains = {k: config()["controller"]["predictive"][k] for k in "xz"}
     fig, axs = plt.subplots(1, len(titles), figsize=size_in, sharey=True)
     flown = waiting = False
+    any_flown = any(hover(axis, exp=(exp,), label=(q["label"],)) for q in tests(exp, axis))
     for ax, q, title in zip(axs, tests(exp, axis), titles):
-        rows = hover(axis, exp=(exp,), label=(q["label"],)) + (hover(axis, exp=q["same_as"][:1], label=q["same_as"][1:]) if "same_as" in q else [])
+        rows = hover(axis, exp=(exp,), label=(q["label"],)) + (hover(axis, exp=q["same_as"][:1], label=q["same_as"][1:]) if "same_as" in q and any_flown else [])
         real = bool(rows)
         flown, waiting = flown or real, waiting or not real
         sim = [r for r in results()["sim"]["hover"] if (r["exp"], r["axis"], r["label"]) == (exp, axis, q["label"])]
