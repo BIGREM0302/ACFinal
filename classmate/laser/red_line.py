@@ -15,6 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGS = ("LEFT", "UP2", "RIGHT", "ARC")
+CROWN_CM = 4.       # near B, half for a drone that answers as measured, half reserve for a slower one
 # Response of drone 1 and 2 in this program, identified from the 46 flights of 2026-12-25: gain [cm/s per RC], dead zone [RC],
 # natural frequency, damping, delay [s]. The roll answers about 0.1 s later than in the lap program.
 MODEL = ({"x": (2.19, 5.7, 3.0, 1.28, .20), "z": (1.14, 18., 4.5, .74, .10)},
@@ -46,7 +47,9 @@ class RedLine:
             p[key] = {n: (float(v) * k if n in ("kp", "ki", "kd", "ka") else v) for n, v in p[key].items()}
         p.update(speeds, full_lap=False, launch_timeout_s=15.)
         self.limits = p["rc_limits"]
-        line = c.red[1:]
+        line = c.red[1:].copy()
+        # The drone arrives above B: it still climbs when the arc ends, and more so when it answers slowly. Aim lower there
+        line[:, 1] += CROWN_CM * np.clip(1. - (line[:, 1] - c.B[1]) / 40., 0., 1.)
         self.pc = lib.PredictivePathController(line, False, mx, mz, p)
         self.pc.geo.y_mid = -135.                    # the gain of the roll was measured around this height
         ends = np.r_[0., np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]

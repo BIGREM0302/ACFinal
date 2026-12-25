@@ -33,6 +33,6 @@ laser:                             # 計分秒數，越小越好。done = 飛到
   official: {drone1: {score: [14.5, 21.6], n: 11, done: 11, pad: 5}, drone2: {score: [13.3, 24.6], n: 10, done: 8, pad: 4}}
   next_safe: {sim: 13.2}
   next_fast: {sim: 11.8}
-  next_ultra: {sim: 10.7}
+  next_ultra: {sim: 10.5}
   mine: {}
 laser_sim_reference: 14.4          # L68 在同一個模擬裡的秒數
