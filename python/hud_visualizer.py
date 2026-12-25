@@ -68,15 +68,33 @@ def render_hud(
     mode: str,
     hud_scale: float = 1.0,
     history: Optional[List[Dict[str, Any]]] = None,
+    scene: Any = None,
+    setup: str = "",
 ) -> np.ndarray:
     """Create side-by-side live HUD frame (Camera+Overlay | Foreground Mask + Telemetry Panel)."""
     h, w = frame_bgr.shape[:2]
     left = frame_bgr.copy()
 
+    geo = scene is not None and scene.geometric
+    if geo:  # white line (cyan) and, for the corrected view, where the drone has to appear at its present distance (gold)
+        cv2.polylines(left, [np.round(ref.waypoints_px).astype(np.int32).reshape(-1, 1, 2)], True, (255, 255, 0), 2, cv2.LINE_AA)
+        goal = np.round(scene.line_in_picture(scene.line)).astype(np.int32)
+        if scene.view == "board":
+            cv2.polylines(left, [goal.reshape(-1, 1, 2)], True, (0, 190, 255), 2, cv2.LINE_AA)
+        a, b = tuple(int(v) for v in goal[0]), tuple(int(v) for v in goal[min(6, len(goal) - 1)])
+        cv2.arrowedLine(left, a, b, (0, 255, 0), 3, tipLength=0.5)
+        if step_out["phase"] == MissionPhase.WAIT_START:
+            q = tuple(int(round(v)) for v in scene.place_px)
+            cv2.ellipse(left, q, (30, 9), 0, 0, 360, (255, 0, 255), 3, cv2.LINE_AA)
+            text = f"DRONE HERE: {abs(scene.launch_x):.0f}cm {'RIGHT' if scene.launch_x >= 0 else 'LEFT'}, {scene.gap_ref:.0f}cm FROM BOARD"
+            tw = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)[0][0]
+            cv2.putText(left, text, (max(4, min(w - tw - 4, q[0] - tw // 2)), max(50, min(h - 8, q[1] - 16))), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 2, cv2.LINE_AA)
+
     # 1. Draw Ideal Path (Reference Standard Input)
     wps_int = np.round(ref.waypoints_px).astype(np.int32).reshape(-1, 1, 2)
-    cv2.polylines(left, [wps_int], ref.closed_loop, (255, 255, 0), 2, cv2.LINE_AA)
-    if len(ref.waypoints_px) > 0:
+    if not geo:
+        cv2.polylines(left, [wps_int], ref.closed_loop, (255, 255, 0), 2, cv2.LINE_AA)
+    if len(ref.waypoints_px) > 0 and not geo:
         sp = tuple(np.round(ref.waypoints_px[0]).astype(int))
         cv2.circle(left, sp, 7, (0, 255, 0), -1)
         if len(ref.waypoints_px) > 4:
@@ -131,7 +149,8 @@ def render_hud(
     tag = "DRY-RUN SIM" if dry_run else "LIVE TELLO"
     phase: MissionPhase = step_out["phase"]
     taking_off = bool(drone_state.get("takeoff_pending", False)) and phase == MissionPhase.WAIT_START
-    phase_label = "TAKING OFF..." if taking_off else PHASE_NAMES[phase]
+    landing = bool(drone_state.get("landing", False))
+    phase_label = "TAKING OFF..." if taking_off else "LANDING - WAIT" if landing else PHASE_NAMES[phase]
     banner_col = (0, 180, 255) if taking_off else ((0, 255, 180) if phase != MissionPhase.WAIT_START else (0, 220, 255))
     slow = fps < 20.0  # the computer or the camera is too slow for a good flight
     if slow:
@@ -141,6 +160,11 @@ def render_hud(
     text_w = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0][0]
     fit = min(1.0, (w - 20) / max(1, text_w))  # narrow camera ROI: shrink the text instead of cutting it off
     cv2.putText(left, banner, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * fit, banner_col, 2 if fit > 0.85 else 1, cv2.LINE_AA)
+    notice = drone_state.get("notice")
+    if notice:  # what stops the flight, in large letters
+        size = min(0.8, 0.8 * (w - 24) / max(1, cv2.getTextSize(notice, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)[0][0]))
+        cv2.rectangle(left, (0, 34), (w, 76), (30, 30, 200), -1)
+        cv2.putText(left, notice, (12, 63), cv2.FONT_HERSHEY_SIMPLEX, size, (255, 255, 255), 2, cv2.LINE_AA)
 
     # Right panel: scale mask height dynamically so telemetry & RC bars never overlap keys legend on cropped ROIs
     panel_w = max(440, int(w * 0.45))
@@ -159,12 +183,16 @@ def render_hud(
     mask_resized = cv2.resize(mask_bgr, (max(1, int(w * scale)), max(1, int(h * scale))))
     chart_x = 10 + mask_resized.shape[1] + 10
     _draw_error_chart(right, chart_x, 30, panel_w - 10 - chart_x, box_h, history or [])
-    cv2.putText(right, "Foreground Mask & Tracking", (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (220, 220, 220), 1)
+    cv2.putText(right, setup or "Foreground Mask & Tracking", (12, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (120, 235, 255), 1, cv2.LINE_AA)
     right[30 : 30 + mask_resized.shape[0], 10 : 10 + mask_resized.shape[1]] = mask_resized
 
     y0 = mask_h + 15
+    if geo and det.centroid_px is not None:
+        c_mu = scene.to_mission(det.centroid_px)
     pos_str = (
-        f"({det.centroid_px[0]*px2cm:6.1f}, {det.centroid_px[1]*px2cm:6.1f}) cm"
+        f"x {c_mu[0]:+6.1f}  height {-c_mu[1]:6.1f} cm"
+        if geo and det.centroid_px is not None
+        else f"({det.centroid_px[0]*px2cm:6.1f}, {det.centroid_px[1]*px2cm:6.1f}) cm"
         if det.centroid_px is not None
         else "NOT DETECTED"
     )
@@ -183,6 +211,8 @@ def render_hud(
     wall_gap = step_out.get("wall_gap_cm")
     if wall_gap is not None:  # own shadow on the wall is near the drone
         depth_disp = f"WALL GAP {wall_gap:2.0f}cm  b={int(step_out['rc'][1]):+d}"
+    if geo:
+        depth_disp = f"Board gap {scene.gap_cm:3.0f} cm  b={int(step_out['rc'][1]):+d}" if scene.gap_cm is not None else "Board gap --"
     spd_pct = int(round(float(step_out.get("speed_scale", 1.0)) * 100))
     ffx_v = float(step_out.get("ff_x_rc", 0.0))
     ffzu_v = float(step_out.get("ff_z_up_rc", step_out.get("ff_z_rc", 0.0)))
@@ -224,7 +254,7 @@ def render_hud(
     cv2.line(right, (10, ky - 8), (panel_w - 10, ky - 8), (70, 70, 70), 1)
     cv2.putText(
         right,
-        "Keys: [SPACE] Takeoff/Next | [C] Auto-Calib | [B] BG | [L] Land",
+        "Keys: [SPACE] Takeoff (once) | [C] Calibrate | [B] Background",
         (12, ky + 10),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.41,
@@ -233,8 +263,8 @@ def render_hud(
     )
     cv2.putText(
         right,
-        "      [ [ / ] ] Speed -10%/+10% (WAIT_START) | [0] Reset 100%" if phase == MissionPhase.WAIT_START
-        else "      [UP] 10 cm closer to the wall | [DOWN] 10 cm away from it",
+        "      [ [ / ] ] Speed -10% / +10% | [0] 100%" if phase == MissionPhase.WAIT_START
+        else "      Flying automatically: do not press anything",
         (12, ky + 30),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.41,
@@ -243,7 +273,7 @@ def render_hud(
     )
     cv2.putText(
         right,
-        "      [E] Emergency Cut Motors   | [Q / ESC] Land & Exit",
+        "      Danger only: [L] Land | [E] Cut motors   [Q] Exit",
         (12, ky + 50),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.41,

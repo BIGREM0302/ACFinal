@@ -1,0 +1,3 @@
+# 評分修正「關」：讓飛機「在攝影機畫面上」壓在白線上（原本 Claude 版本的做法）。
+label: "不修正（看攝影機畫面）"
+project: {scoring_view: "camera"}

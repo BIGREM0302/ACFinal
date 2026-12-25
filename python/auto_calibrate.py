@@ -312,6 +312,8 @@ def run_auto_calibration(
         pad_x = max(70, int(round(0.24 * tw)))
         pad_top = max(55, int(round(0.20 * th)))
         pad_bot = max(120, int(round((0.40 if eff_mode == "theme2_race" else 0.36) * th)))
+        if eff_mode == "theme1":  # full height: the drone stands on the floor in front of the board and must be seen from there
+            pad_x, pad_top, pad_bot = max(90, int(round(0.30 * tw))), fh, fh
         rx1 = max(0, x1 - pad_x)
         ry1 = max(0, y1 - pad_top)
         rx2 = min(fw, x2 + pad_x)
@@ -382,7 +384,9 @@ def run_auto_calibration(
         f"shadow_thresh={shadow_thresh}, dark_floor={shadow_dark_floor}, diff_thresh={static_diff_thresh}"
     )
 
-    ok = red_mask is not None and len(ref_final.waypoints_px) >= 12
+    ok = red_mask is not None and len(ref_final.waypoints_px) >= 12 and ref_final.found
+    if not ref_final.found:
+        notes.append("WARNING: 看不到完整的紅色封閉線（有人擋住，或圖形沒有完全入鏡），這次校正不採用")
     return AutoCalibResult(
         ok=ok,
         roi=new_roi,
@@ -432,6 +436,19 @@ def apply_auto_calibration_to_cfg(cfg: Dict[str, Any], res: AutoCalibResult, wri
         update_yaml_scalar(path, "vision_drone", "shadow_thresh", int(res.shadow_thresh))
         update_yaml_scalar(path, "vision_drone", "shadow_dark_floor", int(res.shadow_dark_floor))
         update_yaml_scalar(path, "vision_drone", "static_diff_thresh", int(res.static_diff_thresh))
+
+
+def save_camera_pose(cfg: Dict[str, Any], frames: List[np.ndarray]) -> List[str]:
+    """Camera pose from the circle or square just calibrated; a polygon keeps using it as long as the camera stands still."""
+    import profiles
+    from scene import BoardScene
+
+    x, y, w, h = (int(v) for v in cfg["camera"]["roi"])
+    cut = [f[y : y + h, x : x + w] if w > 0 and h > 0 else f for f in frames]
+    profiles.load_pose(cfg)
+    scene = BoardScene(cfg, extract_scene_reference(np.median(np.stack(cut), axis=0).astype(np.uint8), cfg), cut[:3])
+    profiles.save_pose(scene.cam)
+    return [*scene.cam.notes, f"鏡頭離板 {scene.cam.distance:.0f} cm｜起飛點：中線往{'右' if scene.launch_x >= 0 else '左'} {abs(scene.launch_x):.0f} cm、離板 {scene.gap_ref:.0f} cm"]
 
 
 def _load_source_frames(cfg: Dict[str, Any], num_cam_frames: int = 15) -> Tuple[List[np.ndarray], Any]:
@@ -548,6 +565,9 @@ def main() -> None:
         if res.ok:
             apply_auto_calibration_to_cfg(cfg, res, write_yaml=True)
             print(f"[AutoCalib] 已自動寫入全部校正參數至 {cfg['_meta']['config_path']}！")
+            if cfg["project"]["mode"] == "theme1":
+                for n in save_camera_pose(cfg, frames):
+                    print(f"  - {n}")
         else:
             print("[AutoCalib] 警告：未穩定偵測到紅色軌跡，為確保安全未覆寫 config.yaml。")
 
@@ -568,6 +588,9 @@ def main() -> None:
                     if res.ok:
                         apply_auto_calibration_to_cfg(cfg, res, write_yaml=True)
                         print(f"[AutoCalib] 已儲存全部校正參數至 {cfg['_meta']['config_path']}！")
+                        if cfg["project"]["mode"] == "theme1":
+                            for n in save_camera_pose(cfg, frames):
+                                print(f"  - {n}")
                     else:
                         print("[AutoCalib] 偵測品質未達門檻，已取消儲存。")
                     break

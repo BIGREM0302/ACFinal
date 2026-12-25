@@ -1,0 +1,98 @@
+# 生報告模式的定點實驗參數。只有 report_mode/lab.py 會讀這個檔，正式飛行完全不會用到。
+# 單位：kp = RC/cm、ki = RC/(cm*s)、kd = RC/(cm/s)；d、v = cm/s；w = rad/s；amp、half = cm
+# same_as：同一台飛機在別的實驗已經飛過相同參數，不用再飛
+# 純 P 的理論臨界增益（模型）：水平約 1.62～1.74，垂直約 5.0～7.0。下面最大只用到水平 74 %、垂直 60 %。
+
+A1:
+  label: "Kp 掃描（純 P）"
+  kind: step
+  x_step_cm: 40.0
+  z_step_cm: 15.0
+  x_hold_s: 5.0
+  z_hold_s: 3.0
+  tests:
+    - {axis: x, label: "P 0.3", kp: 0.30, ki: 0.0, kd: 0.0}
+    - {axis: x, label: "P 0.6", kp: 0.60, ki: 0.0, kd: 0.0}
+    - {axis: x, label: "P 0.9", kp: 0.90, ki: 0.0, kd: 0.0}
+    - {axis: x, label: "P 1.2", kp: 1.20, ki: 0.0, kd: 0.0}
+    - {axis: z, label: "P 1.0", kp: 1.00, ki: 0.0, kd: 0.0}
+    - {axis: z, label: "P 2.0", kp: 2.00, ki: 0.0, kd: 0.0}
+    - {axis: z, label: "P 3.0", kp: 3.00, ki: 0.0, kd: 0.0}
+
+A2:
+  label: "Kd 掃描（Kp 固定）"
+  kind: step
+  x_step_cm: 40.0
+  z_step_cm: 15.0
+  x_hold_s: 5.0
+  z_hold_s: 3.0
+  tests:
+    - {axis: x, label: "Kd 0",    kp: 0.90, ki: 0.0, kd: 0.0, same_as: [A1, "P 0.9"]}
+    - {axis: x, label: "Kd 0.25", kp: 0.90, ki: 0.0, kd: 0.25}
+    - {axis: x, label: "Kd 0.5",  kp: 0.90, ki: 0.0, kd: 0.50}
+    - {axis: x, label: "Kd 0.8",  kp: 0.90, ki: 0.0, kd: 0.80}
+    - {axis: z, label: "Kd 0",    kp: 3.00, ki: 0.0, kd: 0.0, same_as: [A1, "P 3.0"]}
+    - {axis: z, label: "Kd 0.3",  kp: 3.00, ki: 0.0, kd: 0.30}
+    - {axis: z, label: "Kd 0.6",  kp: 3.00, ki: 0.0, kd: 0.60}
+
+A3:
+  label: "Ki 與抗擾動（加入固定擾動）"
+  kind: signal
+  tests:
+    - {axis: x, type: dist, label: "PD",         kp: 0.90, ki: 0.0,  kd: 0.50, d: 12.0, on_s: 6.0, off_s: 5.0}
+    - {axis: x, type: dist, label: "PID Ki 0.35", kp: 0.90, ki: 0.35, kd: 0.50, d: 12.0, on_s: 6.0, off_s: 5.0}
+    - {axis: x, type: dist, label: "PID Ki 0.6",  kp: 0.90, ki: 0.60, kd: 0.50, d: 12.0, on_s: 6.0, off_s: 5.0}
+    - {axis: z, type: dist, label: "PD",         kp: 2.20, ki: 0.0,  kd: 0.50, d: 10.0, on_s: 5.0, off_s: 4.0}
+    - {axis: z, type: dist, label: "PID Ki 0.8",  kp: 2.20, ki: 0.80, kd: 0.50, d: 10.0, on_s: 5.0, off_s: 4.0}
+    - {axis: z, type: dist, label: "PID Ki 1.6",  kp: 2.20, ki: 1.60, kd: 0.50, d: 10.0, on_s: 5.0, off_s: 4.0}
+
+A4:
+  label: "斜坡追蹤與系統型別（Kv）"
+  kind: signal
+  tests:
+    - {axis: x, type: ramp, label: "PD",       kp: 0.90, ki: 0.0,  kd: 0.50, ff: 0.0, v: 15.0, half: 37.5, dwell_s: 2.0}
+    - {axis: x, type: ramp, label: "PID",      kp: 0.90, ki: 0.60, kd: 0.50, ff: 0.0, v: 15.0, half: 37.5, dwell_s: 2.0}
+    - {axis: x, type: ramp, label: "PD + 前饋", kp: 0.90, ki: 0.0,  kd: 0.50, ff: 1.0, v: 15.0, half: 37.5, dwell_s: 2.0}
+    - {axis: z, type: ramp, label: "PD",       kp: 2.20, ki: 0.0,  kd: 0.50, ff: 0.0, v: 12.0, half: 21.0, dwell_s: 1.5}
+    - {axis: z, type: ramp, label: "PID",      kp: 2.20, ki: 1.60, kd: 0.50, ff: 0.0, v: 12.0, half: 21.0, dwell_s: 1.5}
+    - {axis: z, type: ramp, label: "PD + 前饋", kp: 2.20, ki: 0.0,  kd: 0.50, ff: 1.0, v: 12.0, half: 21.0, dwell_s: 1.5}
+
+# 頻率響應：參考位置走弦波，用實際送出的指令 u 和位置 y 算出 G(jw) = Y/U，不必先假設模型。每個頻率的第一個週期不採計
+A5:
+  label: "頻率響應（水平）"
+  kind: signal
+  tests:
+    - {axis: x, type: sine, label: "0.7 rad/s", kp: 0.90, ki: 0.0, kd: 0.50, amp: 25.0, w: 0.7, cycles: 2}
+    - {axis: x, type: sine, label: "1.1 rad/s", kp: 0.90, ki: 0.0, kd: 0.50, amp: 22.0, w: 1.1, cycles: 3}
+    - {axis: x, type: sine, label: "1.7 rad/s", kp: 0.90, ki: 0.0, kd: 0.50, amp: 16.0, w: 1.7, cycles: 3}
+    - {axis: x, type: sine, label: "2.6 rad/s", kp: 0.90, ki: 0.0, kd: 0.50, amp: 14.0, w: 2.6, cycles: 4}
+    - {axis: x, type: sine, label: "3.8 rad/s", kp: 0.90, ki: 0.0, kd: 0.50, amp: 14.0, w: 3.8, cycles: 6}
+    - {axis: x, type: sine, label: "5.5 rad/s", kp: 0.90, ki: 0.0, kd: 0.50, amp: 14.0, w: 5.5, cycles: 9}
+
+A6:
+  label: "頻率響應（垂直）"
+  kind: signal
+  tests:
+    - {axis: z, type: sine, label: "0.7 rad/s", kp: 2.20, ki: 0.0, kd: 0.50, amp: 20.0, w: 0.7, cycles: 2}
+    - {axis: z, type: sine, label: "1.2 rad/s", kp: 2.20, ki: 0.0, kd: 0.50, amp: 14.0, w: 1.2, cycles: 3}
+    - {axis: z, type: sine, label: "2.0 rad/s", kp: 2.20, ki: 0.0, kd: 0.50, amp: 9.0,  w: 2.0, cycles: 4}
+    - {axis: z, type: sine, label: "3.2 rad/s", kp: 2.20, ki: 0.0, kd: 0.50, amp: 7.0,  w: 3.2, cycles: 6}
+    - {axis: z, type: sine, label: "5.0 rad/s", kp: 2.20, ki: 0.0, kd: 0.50, amp: 6.0,  w: 5.0, cycles: 8}
+    - {axis: z, type: sine, label: "7.5 rad/s", kp: 2.20, ki: 0.0, kd: 0.50, amp: 6.0,  w: 7.5, cycles: 12}
+
+A7:
+  label: "設計方法比較（Z-N、根軌跡、延遲補償）"
+  kind: step
+  x_step_cm: 40.0
+  z_step_cm: 15.0
+  x_hold_s: 5.0
+  z_hold_s: 3.0
+  tests:
+    - {axis: x, label: "Z-N P",      kp: 0.66, ki: 0.0,  kd: 0.0}
+    - {axis: x, label: "Z-N PID",    kp: 0.79, ki: 0.49, kd: 0.32}
+    - {axis: x, label: "根軌跡 PID", kp: 0.90, ki: 0.15, kd: 0.50}
+    - {axis: x, label: "PID + 延遲補償", kp: 1.90, ki: 0.30, kd: 1.45, pred: true}
+    - {axis: z, label: "Z-N P",      kp: 2.60, ki: 0.0,  kd: 0.0}
+    - {axis: z, label: "Z-N PID",    kp: 3.15, ki: 3.90, kd: 0.63}
+    - {axis: z, label: "根軌跡 PID", kp: 2.20, ki: 0.40, kd: 0.50}
+    - {axis: z, label: "PID + 延遲補償", kp: 3.10, ki: 0.60, kd: 1.00, pred: true}

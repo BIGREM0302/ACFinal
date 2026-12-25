@@ -1,0 +1,18 @@
+# 自動步階響應試飛（報告 Q1：不同 Kp、Ki、Kd 對暫態與穩態的影響）
+# 飛機停在圖形中央，左右來回跳 x_step、上下來回跳 z_step；每組參數各跳一次去、一次回，全程不需要人工操作。
+# 單位：Kp = RC/cm，Ki = RC/(cm*s)，Kd = RC/(cm/s)。pred: true = 使用延遲補償（預測）
+x_step_cm: 40.0
+z_step_cm: 20.0
+x_hold_s: 4.0
+z_hold_s: 3.0
+tests:
+  - {axis: x, label: "P  low Kp",   kp: 0.45, ki: 0.0,  kd: 0.0}
+  - {axis: x, label: "P  high Kp",  kp: 0.90, ki: 0.0,  kd: 0.0}
+  - {axis: x, label: "PD",          kp: 0.90, ki: 0.0,  kd: 0.50}
+  - {axis: x, label: "PID",         kp: 0.90, ki: 0.35, kd: 0.50}
+  - {axis: x, label: "PID + delay compensation", kp: 1.90, ki: 0.30, kd: 1.45, pred: true}
+  - {axis: z, label: "P  low Kp",   kp: 1.00, ki: 0.0,  kd: 0.0}
+  - {axis: z, label: "P  high Kp",  kp: 2.20, ki: 0.0,  kd: 0.0}
+  - {axis: z, label: "PD",          kp: 2.20, ki: 0.0,  kd: 0.50}
+  - {axis: z, label: "PID",         kp: 2.20, ki: 0.80, kd: 0.50}
+  - {axis: z, label: "PID + delay compensation", kp: 3.10, ki: 0.60, kd: 1.00, pred: true}

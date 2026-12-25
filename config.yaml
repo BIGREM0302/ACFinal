@@ -36,6 +36,27 @@ project:
   # 輸出紀錄資料夾 (相對於 Final/)
   output_dir: "logs"
 
+  # 評分基準（每次飛行前由選單選擇，見 profiles/score_*.yaml）：
+  #   "board"  = 投影修正：飛機正對板子時壓在白線上（同學版本的做法）
+  #   "camera" = 不修正：在攝影機畫面上飛機壓在白線上
+  scoring_view: "board"
+
+# ==============================================================================
+# 0-1. 相機與板子的幾何關係（任何封閉圖形都適用）
+# ==============================================================================
+geometry:
+  enabled: true
+  focal_px: 968.0               # StreamCam 在 1280 px 寬時的焦距 (px)，由 11 趟飛行影像算出
+  camera_board_cm: 430.0        # 鏡頭離板距離；圓形／方形會自動算出，多邊形才會用到這個值
+  camera_height_cm: 110.0       # 鏡頭離地高度（要用捲尺量準）
+  camera_right_cm: 0.0          # 鏡頭在圖形中線右邊幾公分
+  size_cm: 150.0                # 圓形直徑／方形邊長
+  line_low_cm: 60.0             # 白線最低點離地高度
+  body_board_cm: 65.0           # 起飛點與飛行中機身中心離板的距離
+  join_height_cm: 88.0          # 起飛後在這個高度附近切入軌跡，起飛點由此算出
+  shape_tolerance_cm: 0.75      # 與理想圓／方的平均差小於此值才認定為圓形／方形
+
+
 # ==============================================================================
 # 1. 無人機通訊與安全設定 [實飛核心 — 方向極性與限速在此調] (Tello SDK 3.0 UDP)
 # ==============================================================================
@@ -95,10 +116,10 @@ camera:
   # 圓形直徑 150 cm / 畫面中圓形直徑像素數 = px2cm
   # 例如 720p 畫面中 150 cm 圓約佔 500 px -> 150 / 500 = 0.30 cm/px
   # 可執行 python python/calibrate_scale.py 點兩點自動校正並更新此值！
-  px2cm: 0.47601
+  px2cm: 0.41332
   # 感興趣區域 ROI [x, y, w, h]，設為 [0, 0, 0, 0] 表示使用全畫面
   # 強烈建議框出地圖牆面範圍，避免旁邊走動的人被 GMM 當成無人機！
-  roi: [386, 60, 531, 562]
+  roi: [266, 0, 660, 720]
 
 # ==============================================================================
 # 3. 無人機影像追蹤參數 [實飛必調 — 陰影剔除/靜止防消失/反光片] (Lab 2 v9)
@@ -119,14 +140,14 @@ vision_drone:
 
   bg_learn_frames: 25           # 起飛前學習乾淨背景的幀數
   blur_sigma: 1.5               # 高斯模糊 sigma (1.5 保持遠處小機身銳利)
-  shadow_thresh: 108  # 白牆陰影絕對亮度上限 (0~255)，高於此亮度視為牆面反光/淺影
+  shadow_thresh: 101  # 白牆陰影絕對亮度上限 (0~255)，高於此亮度視為牆面反光/淺影
   shadow_ratio_max: 0.70        # 光度陰影比值上限 (gray/bg > 0.70 且不夠暗則視為白牆陰影剔除)
-  shadow_dark_floor: 66  # 絕對深色保護門檻：亮度 <= 95 一律保留 (避免飛過紅線時被誤刪)
+  shadow_dark_floor: 62  # 絕對深色保護門檻：亮度 <= 95 一律保留 (避免飛過紅線時被誤刪)
   suppress_brighter_hole: true  # 起飛後只追比乾淨背景暗的實體機身，過濾無人機離開地板留下的亮色破洞殘影
   gmm_history: 400              # GMM 記憶長度 (越大越不容易把懸停無人機學進背景)
   gmm_var_threshold: 22.0       # GMM 前景變異數門檻
   gmm_learning_rate: 0.002      # 起飛後 GMM 學習率 (調小以防止懸停時無人機融入背景)
-  static_diff_thresh: 17  # 靜態背景差門檻 (0~255)
+  static_diff_thresh: 16  # 靜態背景差門檻 (0~255)
 
   # 形態學濾波 (Lab2 v9 三明治形態學 — 縮小閉運算半徑避免把機身與牆面陰影黏在一起)
   pre_min_area_px: 15           # 閉運算前去除極小噪點
@@ -163,14 +184,14 @@ vision_drone:
 vision_track:
   # 紅色軌跡 HSV 範圍 (OpenCV H: 0~179，紅色橫跨 0 附近與 170~179)
   # 若現場燈光偏暖/偏冷，請執行 python python/calibrate_hsv.py 微調
-  red_hsv_low1: [0, 122, 91]
+  red_hsv_low1: [0, 130, 86]
   red_hsv_high1: [8, 255, 255]
-  red_hsv_low2: [172, 122, 91]
+  red_hsv_low2: [172, 130, 86]
   red_hsv_high2: [179, 255, 255]
 
   # Theme 2 藍色方塊 (B 點與 C 點) HSV 範圍
-  blue_hsv_low: [96, 55, 45]
-  blue_hsv_high: [121, 255, 255]
+  blue_hsv_low: [98, 55, 72]
+  blue_hsv_high: [119, 255, 255]
   blue_min_area_px: 200
 
   # Theme 2 黑色障礙物 HSV 亮度上限 (僅供顯示與安全檢查)
@@ -257,6 +278,16 @@ controller:
   path_tracker: "predictive"
 
   predictive:
+    full_lap: true              # 從切入點起算完整一圈，回到同一點才降落
+    join_back_cm: 80.0          # 在起飛點前後多少公分內尋找最近的切入點
+    join_ahead_cm: 80.0
+    finish_margin_cm: 0.0
+    overshoot_cm: 10.0          # 飛滿一圈後固定再多飛幾公分才降落
+    cover_tol_cm: 8.0           # 離白線幾公分內算進入軌道，一圈從這裡開始算
+    cover_max_cm: 120.0         # 最晚從開頭後幾公分開始算；0 = 不多飛
+    design_gain: {x: 1.85, z: 0.98}   # 下面的 kp、ki、kd 是依這組推力增益設計的；換飛機或換評分基準會自動換算
+    feedforward: 1.0            # 1 = 使用前饋；0 = 只靠回授（對照實驗）
+    delay_compensation: true    # 延遲補償（對照實驗可關閉）
     # 巡航速度上限 (cm/s)：HUD 的 [ / ] 與 --speed-scale 會等比例縮放
     cruise_vx_cm_s: 44.0        # 水平
     climb_cm_s: 46.0            # 上升
@@ -376,6 +407,23 @@ controller:
 
   # --- (D2) 防貼牆守門員：機身投在牆上的影子越靠近機身 = 離牆越近，太近就主動往後退 (優先於 depth_hold) ---
   # 實飛影片證實 172834、164456 等 4 趟曾經貼著牆飛，而機身寬度只變化 2~3%，depth_hold 看不出來
+  # 離板距離控制 (pitch)：機身寬度與高度感測器融合出的距離 + PI 控制
+  # 兩台飛機在實飛中都固定以約 6 cm/s 往板子漂，積分項從這個已知漂移開始。
+  gap_hold:
+    enabled: true
+    ref_cm: 65.0
+    kp: 0.70                    # 每差 1 cm 要求的離開速度 (cm/s)
+    ki: 0.12
+    kd: 0.25
+    max_speed_cm_s: 16.0
+    near_cm: 48.0               # 離板比這個近時，允許用更快的速度退開
+    max_speed_near_cm_s: 28.0
+    # 12/25 的 31 趟：往右、往上飛會被推向板子，往左、往下則相反 (兩台相同)。先補償，不必等距離變了才修正
+    push_per_speed: {right: 0.08, up: 0.08}
+    max_rc_away: 34             # 離開板子的最大 RC
+    max_rc_toward: 14           # 靠近板子的最大 RC
+    slew_rc_s: 60.0
+
   wall_guard:
     enabled: true
     min_gap_cm: 24.0            # 影子與機身下緣的距離小於此值即後退 (約離牆 20 cm；0 = 已經碰牆)
@@ -419,6 +467,10 @@ tello_model:
     zeta: 0.67
     delay_s: 0.055
     height_slope: 0.0
+  y:                            # 前後 (pitch)
+    gain: 1.2
+    deadzone_rc: 3.7
+    drift_cm_s: 6.5             # 固定往板子漂的速度 (cm/s)
 
 # ==============================================================================
 # 7. Lab 1 / Lab 3 模型與模擬器參數 [僅模擬用 SIM ONLY — dry_run: false 實飛時完全不讀取]

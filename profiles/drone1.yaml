@@ -1,0 +1,10 @@
+# 一號機（Wi-Fi：TELLO-D00C17）
+# 數值由 2026-12-25 現場 6 趟實飛鑑別（實際公分；已排除貼近牆面的時段）。選單 M 會用新的飛行紀錄更新這個檔案。
+name: "Drone 1"
+label: "一號機"
+wifi: ["D00C17"]          # Wi-Fi 名稱中只要含有這串文字，就會自動選用這個檔案
+size_const: 4500.0        # 機身在畫面中的寬度 (px，標準差) x 鏡頭到飛機的距離 (cm)
+tello_model:
+  x: {gain: 1.86, deadzone_rc: 4.5, wn: 2.90, zeta: 0.91, delay_s: 0.140, height_slope: 0.29}   # 左右 (roll)
+  z: {gain: 0.945, deadzone_rc: 11.0, wn: 5.20, zeta: 0.98, delay_s: 0.040, height_slope: 0.0}  # 上下 (throttle)
+  y: {gain: 1.27, deadzone_rc: 3.7, drift_cm_s: 6.3}                                            # 前後 (pitch)；drift = 固定往牆漂的速度

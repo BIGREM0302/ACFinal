@@ -16,6 +16,7 @@ the last step converts them to RC. Coordinates are image cm: +x right, +z down.
 
 from __future__ import annotations
 
+import copy
 import math
 from collections import deque
 from dataclasses import dataclass, replace
@@ -154,7 +155,9 @@ class AxisObserver:
         return p, v, a, d
 
     def predict_to(self, t: float) -> None:
-        if t > self.t:
+        if t - self.t > 2.0:  # never integrate over a long gap (or from an unset clock): it would block the control loop
+            self.t = t
+        elif t > self.t:
             self.p, self.v, self.a, self.d = self._run(self.t, t)
             self.t = t
 
@@ -265,10 +268,40 @@ class PathGeometry:
         self.ds = self.length / n
         s = np.linspace(0.0, self.length, n + 1)
         self.pts = np.column_stack([np.interp(s, s_w, poly[:, 0]), np.interp(s, s_w, poly[:, 1])])
+        self.n_loop = n                  # points of one lap of a closed line
         # Height scale of the gain schedule: the lowest point of every course track is ~60 cm above the floor, and the
         # model was identified around 135 cm (circle centre) with +-75 cm of travel
         self.y_mid = float(w[:, 1].max()) - 75.0
         self.y_half = 75.0
+
+    def rolled(self, s0: float) -> "PathGeometry":
+        """The same closed line, starting (and ending) s0 cm further along: every lap is a complete lap."""
+        g = copy.copy(self)
+        body = np.roll(self.pts[:-1], -(int(round(s0 / self.ds)) % (len(self.pts) - 1)), axis=0)
+        g.pts = np.vstack([body, body[:1]])
+        return g
+
+    def extended(self, extra_cm: float) -> "PathGeometry":
+        """The same closed line flown extra_cm further than one lap: the second time over its beginning."""
+        g = copy.copy(self)
+        g.pts = np.vstack([self.pts, self.beyond(int(round(extra_cm / self.ds)))])
+        return g
+
+    def beyond(self, k: int) -> np.ndarray:
+        """The k points that follow the end of a closed line."""
+        return self.pts[(len(self.pts) - 1 + np.arange(1, k + 1)) % self.n_loop]
+
+    def distance(self, p: Vec2) -> float:
+        return float(np.hypot(self.pts[:, 0] - p[0], self.pts[:, 1] - p[1]).min())
+
+    def nearest_around(self, p: Vec2, back: float, ahead: float) -> Tuple[float, float]:
+        """Nearest point of a closed line within [-back, +ahead] cm around its start: (s, distance)."""
+        n = len(self.pts) - 1
+        k = np.arange(-min(n // 2 - 1, int(back / self.ds)), min(n // 2 - 1, int(ahead / self.ds)) + 1)
+        q = self.pts[k % n]
+        d = np.hypot(q[:, 0] - p[0], q[:, 1] - p[1])
+        i = int(np.argmin(d))
+        return float(k[i]) * self.ds, float(d[i])
 
     def nearest_s(self, p: Vec2, s_max: float) -> Tuple[float, float]:
         n = min(len(self.pts), max(2, int(s_max / self.ds) + 1))
@@ -303,7 +336,7 @@ class PathReference:
         k = np.arange(1, ne + 1)[:, None] * ds
         head = body[0] - k[::-1] * t0
         if geo.closed:
-            tail = geo.pts[1 : 1 + ne]
+            tail = geo.beyond(ne)
         else:
             t1 = body[-1] - body[max(0, n - 8)]
             tail = body[-1] + k * t1 / max(1e-9, float(np.linalg.norm(t1)))
@@ -416,7 +449,17 @@ class PredictivePathController:
     def __init__(self, wps_cm: np.ndarray, closed: bool, model_x: AxisModel, model_z: AxisModel, p: Dict[str, Any]):
         self.mx, self.mz = replace(model_x), replace(model_z)
         self.g0 = (model_x.gain, model_z.gain)  # identified gains: the feedback stays tied to them
-        self.geo = PathGeometry(wps_cm, closed)
+        self.geo = self.geo0 = PathGeometry(wps_cm, closed)
+        # Complete lap: start and finish at the place where the drone joins the line, looked for around the launch point
+        self.full_lap = bool(p.get("full_lap", False)) and self.geo.closed
+        self.join_range = (float(p.get("join_back_cm", 80.0)), float(p.get("join_ahead_cm", 80.0)))
+        # One lap is counted from the place where the drone first comes within cover_tol_cm of the line, and it then flies
+        # overshoot_cm further. Small errors afterwards (corners) do not make the flight longer.
+        self.cover_tol_cm = float(p.get("cover_tol_cm", 8.0))
+        self.overshoot_cm = float(p.get("overshoot_cm", 15.0))
+        self.cover_max_cm = float(p.get("cover_max_cm", 120.0)) if self.full_lap else 0.0   # 0 = stop after one lap
+        self.feedforward = float(p.get("feedforward", 1.0))          # experiments: 0 = feedback only
+        self.predictor = bool(p.get("delay_compensation", True))    # experiments: False = plain PID on the present state
         self.base_lim = SpeedLimits(
             vx=float(p.get("cruise_vx_cm_s", 40.0)), vz_up=float(p.get("climb_cm_s", 42.0)),
             vz_down=float(p.get("descent_cm_s", 26.0)), acc_t=float(p.get("accel_tangent_cm_s2", 40.0)),
@@ -484,6 +527,8 @@ class PredictivePathController:
         self.moved = False      # the tracked object has answered to rc at least once
         self._start: Optional[Tuple[int, float, float, int]] = None  # axis, direction, position when it answered, check no.
         self.false_starts = 0
+        self.extra_cm: Optional[float] = None     # way flown a second time [cm]; None = the drone has not joined the line yet
+        self._entry_from: Optional[Vec2] = None
         self.lost_s = 0.0
         self._lag, self._period = 0.02, 1.0 / 30.0  # capture -> packet sent, time between frames (running averages)
         self.soft = False       # careful mode: reduced gains and speed after a large deviation
@@ -645,6 +690,14 @@ class PredictivePathController:
     def _plan_entry(self) -> None:
         """Choose where to join the red line from the present position and build a reference that starts at rest."""
         p = self.pos
+        if self.full_lap:
+            s0, gap = self.geo0.nearest_around(p, *self.join_range)
+            self.geo = self.geo0.rolled(s0)
+            self._entry_from = None if gap <= self.direct_entry_cm else p
+            self.ref = self._build_ref(0.0, self._entry_from)
+            self.th = 0.0
+            self.extra_cm = None
+            return
         s0, gap = self.geo.nearest_s(p, min(self.entry_skip_cm, 0.12 * self.geo.length))
         if gap <= self.direct_entry_cm:
             self.ref = self._build_ref(s0, None)
@@ -669,6 +722,9 @@ class PredictivePathController:
             wz += max(-14.0, min(14.0, 0.7 * gap_z))
         moved_x, moved_z = self.ox.p - self.launch_p[0], self.oz.p - self.launch_p[1]
         el = t - self.launch_t0
+        # The drone may still sink after its take-off: count the way from the farthest point, not from the first one
+        self.launch_p = (min(self.launch_p[0], self.ox.p) if dx > 0 else max(self.launch_p[0], self.ox.p),
+                         max(self.launch_p[1], self.oz.p) if dz < 0 else min(self.launch_p[1], self.oz.p))
         if abs(dx) >= 0.5:
             v, moved = self.ox.vel * math.copysign(1.0, dx), moved_x * math.copysign(1.0, dx)
         else:
@@ -773,15 +829,16 @@ class PredictivePathController:
               ref: Tuple[float, float, float, float]) -> Tuple[float, float]:
         """2-DOF law for one axis: inverse-model feedforward + PID on the error predicted `delay_s` ahead."""
         r, dr, ddr, dddr = ref
-        p, v, a, d = obs.lookahead(m.delay_s + self.extra_delay)
+        p, v, a, d = obs.lookahead(m.delay_s + self.extra_delay) if self.predictor else (obs.p, obs.v, obs.a, obs.d)
         e = r - p
-        w_ff = dr + 2.0 * m.zeta / m.wn * ddr + dddr / (m.wn * m.wn)
+        w_ff = self.feedforward * (dr + 2.0 * m.zeta / m.wn * ddr + dddr / (m.wn * m.wn))
         q = self.soft_gain if self.soft else 1.0
         integ = max(-self.int_limit, min(self.int_limit, integ + q * g.ki * self.g0[axis] * e * dt))
-        w_fb = q * self.g0[axis] * (g.kp * e + g.kd * (dr - v - d) + g.ka * (ddr - a)) + integ - g.kw * d
-        w_fb = max(-self.fb_limit, min(self.fb_limit, w_fb))
+        w_p, w_d, w_w = q * self.g0[axis] * g.kp * e, q * self.g0[axis] * (g.kd * (dr - v - d) + g.ka * (ddr - a)), -g.kw * d
+        w_fb = max(-self.fb_limit, min(self.fb_limit, w_p + w_d + integ + w_w))
         key = "xz"[axis]
-        self.dbg[key + "_e"], self.dbg[key + "_ff"], self.dbg[key + "_fb"] = e, w_ff, w_fb
+        self.dbg.update({key + "_e": e, key + "_ff": w_ff, key + "_fb": w_fb, key + "_p": w_p, key + "_i": integ, key + "_d": w_d,
+                         key + "_dist": w_w, key + "_pred": p, key + "_ref": r, key + "_vref": dr, key + "_est": obs.p, key + "_vest": v + d})
         return w_ff + w_fb, integ
 
     def _reference(self, th: float, axis: int) -> Tuple[float, float, float, float]:
@@ -790,6 +847,16 @@ class PredictivePathController:
         o = self.offset[axis]
         return (r.at(th, r.r, axis) + o * b[0], r.at(th, r.dr, axis) + o * b[1],
                 r.at(th, r.ddr, axis) + o * b[2], r.at(th, r.dddr, axis) + o * b[3])
+
+    def _cover_start(self, u: float) -> None:
+        """The drone joins the line u cm after the start of the lap: finish one lap after that place, plus the overshoot."""
+        latest = min(self.cover_max_cm, 0.5 * self.geo.length)
+        if self.geo0.distance(self.pos) > self.cover_tol_cm and u < latest:
+            return
+        self.extra_cm = min(max(u, 0.0), latest) + self.overshoot_cm
+        if self.extra_cm > 0.0:  # only the end changes; up to there the new reference is the same function of the clock
+            self.geo = self.geo.extended(self.extra_cm)
+            self.ref = self._build_ref(0.0, self._entry_from)
 
     def _track(self, dt: float) -> TrackCommand:
         ref = self.ref
@@ -801,8 +868,9 @@ class PredictivePathController:
         rate = max(0.0, min(fastest, 1.0 + self.clock_gain * (th_p - self.th)))
         self.th = min(self.th + rate * dt, (ref.n - 2) * ref.DT)
         late = self.extra_delay
-        wx, self.ix = self._axis(self.mx, self.gx, self.ox, 0, self.ix, dt, self._reference(self.th + self.mx.delay_s + late, 0))
-        wz, self.iz = self._axis(self.mz, self.gz, self.oz, 1, self.iz, dt, self._reference(self.th + self.mz.delay_s + late, 1))
+        ahead = (self.mx.delay_s + late, self.mz.delay_s + late) if self.predictor else (0.0, 0.0)
+        wx, self.ix = self._axis(self.mx, self.gx, self.ox, 0, self.ix, dt, self._reference(self.th + ahead[0], 0))
+        wz, self.iz = self._axis(self.mz, self.gz, self.oz, 1, self.iz, dt, self._reference(self.th + ahead[1], 1))
         h = self.h(self.oz.p)
         th_n = ref.project(self.pos, self.th)
         s = ref.s_at(th_n)
@@ -816,6 +884,9 @@ class PredictivePathController:
         finished = s >= ref.length - self.finish_margin_cm and (
             math.hypot(self.ox.p - end[0], self.oz.p - end[1]) <= self.finish_tol_cm or self.th >= ref.t_end + 0.8
         )
+        self.dbg["lap"] = max(0.0, (s - ref.approach_len) / self.geo.length)   # above 1: flying the beginning again
+        if self.extra_cm is None and self.cover_max_cm > 0.0 and s >= ref.approach_len:
+            self._cover_start(s - ref.approach_len)
         tgt = (ref.at(self.th, ref.r, 0) + self.offset[0] * b, ref.at(self.th, ref.r, 1) + self.offset[1] * b)
         return TrackCommand(self.mx.to_rc(wx, h, self.blend[0]), self.mz.to_rc(wz, h, self.blend[1]), self.stage, tgt, finished)
 
@@ -828,9 +899,19 @@ class PredictivePathController:
             self.begin(t)
         return self._launch(t) if self.stage == "launch" else self._track(dt)
 
-    def goto_point(self, target_cm: Vec2) -> Vec2:
-        """Delay-compensated point tracking within the speed limits (laser guidance, landing alignment)."""
-        self.awake = True
+    def wake_here(self) -> None:
+        """The drone obeys rc from now on (used when no line is followed): start the response estimators at this state."""
+        self.awake, self.t_awake = True, self.t
+        self.launch_p = self.pos
+        for est, obs in ((self.ex, self.ox), (self.ez, self.oz)):
+            est.reset(self.t)
+            est.free.reset(self.t, 0.0, obs.v, obs.a)
+            est.free.cmds.extend(obs.cmds)
+
+    def goto_point(self, target_cm: Vec2, wake: bool = True) -> Vec2:
+        """Delay-compensated point tracking within the speed limits (laser guidance, landing alignment, step test)."""
+        if wake and not self.awake:
+            self.wake_here()
         out = []
         q = self.soft_gain if self.soft else 1.0
         for axis, (m, g, obs) in enumerate(((self.mx, self.point_x, self.ox), (self.mz, self.point_z, self.oz))):

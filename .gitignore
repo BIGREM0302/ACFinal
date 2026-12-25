@@ -12,3 +12,7 @@ venv/
 *.asv
 Thumbs.db
 .DS_Store
+
+# Settings of this computer / this set-up
+profiles/last_choice.yaml
+profiles/camera_pose.yaml

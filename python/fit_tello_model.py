@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
+import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -35,10 +38,10 @@ PRIOR = {            # allowed 1-sigma change with respect to the present config
 }
 
 
-# Values of the 2026-12-22 identification; an update may not leave this neighbourhood
+# Mean of both drones on 2026-12-25 (real centimetres); an update may not leave this neighbourhood
 BASE = {
-    "x": {"gain": 1.85, "deadzone_rc": 3.7, "wn": 2.54, "zeta": 0.89, "delay_s": 0.135, "height_slope": 0.41},
-    "z": {"gain": 0.98, "deadzone_rc": 8.8, "wn": 4.03, "zeta": 0.67, "delay_s": 0.055, "height_slope": 0.0},
+    "x": {"gain": 1.88, "deadzone_rc": 4.7, "wn": 2.97, "zeta": 0.97, "delay_s": 0.140, "height_slope": 0.31},
+    "z": {"gain": 0.945, "deadzone_rc": 11.0, "wn": 4.95, "zeta": 0.85, "delay_s": 0.046, "height_slope": 0.0},
 }
 MAX_FIT_ERROR = {"x": 6.0, "z": 4.5}  # cm/s; a worse fit means that something else happened (collision, fall, lost tracking)
 
@@ -60,7 +63,10 @@ def load_flight(run: Path) -> Dict[str, Any]:
     own = run / "config.yaml"  # missing in the logs of November
     cfg = yaml.safe_load((own if own.exists() else FINAL_DIR / "config.yaml").read_text(encoding="utf-8"))
     sent = df["time_s"].to_numpy(float)
-    if "raw_x_cm" in df and df["raw_x_cm"].notna().sum() > 50:
+    board = "x_board_cm" in df and df["x_board_cm"].notna().sum() > 50
+    if board:  # real centimetres in the plane of the drone, floor = 0
+        x, y, lag = df["x_board_cm"].to_numpy(float), df["y_board_cm"].to_numpy(float), 0.0
+    elif "raw_x_cm" in df and df["raw_x_cm"].notna().sum() > 50:
         x, y = df["raw_x_cm"].to_numpy(float), df["raw_y_cm"].to_numpy(float)
         lag = 0.0
     else:  # logs of the first program version: smoothed centroid, polled frames (about 1.4 frames older than the row)
@@ -82,6 +88,14 @@ def load_flight(run: Path) -> Dict[str, Any]:
            "a": df["rc_a"].to_numpy(float)[idx] * int(axis_map["x_sign"]),
            "c": df["rc_c"].to_numpy(float)[idx] * int(axis_map["z_sign"])}
     out["w"] = (g >= max(T_SETTLED, g[0] + 0.8)).astype(float)
+    if board:
+        out["y_mid"] = -135.0
+        gap = df["gap_cm"].to_numpy(float)
+        near = np.interp(g, df["time_s"].to_numpy(float), np.nan_to_num(gap, nan=65.0)) < 25.0  # the board changes the air flow
+        out["w"][near] = 0.0
+        held = df["gap_i_cm_s"].to_numpy(float)[phase == "TRACKING"]  # integral of the distance controller = drift it had to cancel
+        held = held[len(held) // 2 :][np.isfinite(held[len(held) // 2 :])]
+        out["drift"] = float(held.mean()) if len(held) > 30 else math.nan
     return out
 
 
@@ -141,7 +155,62 @@ def fit_axis(flights: List[Dict[str, Any]], prior: Dict[str, float], axis: str) 
     return unpack(sol.x), rms(np.r_[np.zeros(nk), base.x]), rms(sol.x)
 
 
+def update_profiles(last: int = 4) -> None:
+    """Menu M: fit each drone to its own newest real flights and write profiles/droneN.yaml after a confirmation."""
+    import json
+
+    import profiles
+
+    runs = sorted(d for d in (FINAL_DIR / "logs").glob("*_live") if (d / "info.json").exists() and (d / "data.csv").exists())[::-1]
+    for file in profiles.drone_files():
+        d = profiles.read(file)
+        flights: List[Dict[str, Any]] = []
+        for run in runs:
+            info = json.loads((run / "info.json").read_text(encoding="utf-8"))
+            if len(flights) >= last or info.get("drone") != file.stem or not info.get("finished"):
+                continue
+            fl = load_flight(run)
+            if fl["w"].sum() * H >= 5.0:
+                flights.append(fl)
+        if not flights:
+            print(f"[Fit] {d['label']}：還沒有合併版的完整實飛紀錄，維持原模型")
+            continue
+        print(f"\n[Fit] {d['label']}：使用 {len(flights)} 趟：" + "、".join(f["name"][:15] for f in flights))
+        text, good, table = file.read_text(encoding="utf-8"), True, []
+        for axis in ("x", "z"):
+            prior = {k: float(d["tello_model"][axis].get(k, 0.0)) for k in KEYS}
+            th, e0, e1 = fit_axis(flights, prior, axis)
+            th = {k: round(v, 3) for k, v in limit(axis, th).items()}
+            good = good and e1 <= MAX_FIT_ERROR[axis] + 1.0
+            print(f"        {'水平 X' if axis == 'x' else '垂直 Z'}：速度誤差 {e0:.2f} -> {e1:.2f} cm/s｜" + "、".join(f"{k} {prior[k]:.3g}→{th[k]:.3g}" for k in KEYS if prior[k] or th[k]))
+            body = "{" + ", ".join(f"{k}: {th[k]}" for k in KEYS) + "}"
+            text = re.sub(rf"(?m)^(  {axis}: )\{{[^}}]*\}}", lambda m: m.group(1) + body, text)
+            table.append([axis, *(th[k] for k in KEYS), round(e1, 2)])
+        drift = [f["drift"] for f in flights if math.isfinite(f.get("drift", math.nan))]
+        if drift:
+            v = round(max(0.0, min(14.0, float(np.mean(drift)))), 1)
+            print(f"        往板子漂移：{d['tello_model']['y']['drift_cm_s']} → {v} cm/s")
+            text = re.sub(r"(drift_cm_s: )[0-9.]+", lambda m: m.group(1) + str(v), text)
+        if not good:
+            print("[Fit] 警告：這些飛行與模型差異過大（可能有碰撞或追蹤遺失），不寫入")
+            continue
+        if input("      要寫入嗎？（y = 寫入，Enter = 不寫）：").strip().lower() != "y":
+            print("      沒有寫入")
+            continue
+        file.write_text(text, encoding="utf-8", newline="\n")
+        hist = profiles.FOLDER / "model_history.csv"
+        new = not hist.exists()
+        with hist.open("a", encoding="utf-8-sig" if new else "utf-8", newline="") as fh:
+            if new:
+                fh.write("time,drone,axis," + ",".join(KEYS) + ",velocity_error_cm_s,flights\n")
+            for r in table:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M')},{file.stem}," + ",".join(str(q) for q in r) + "," + " ".join(f["name"][:15] for f in flights) + "\n")
+        print(f"      已寫入 {file.name}，下一趟起生效")
+
+
 def main() -> None:
+    if "--profiles" in sys.argv:
+        return update_profiles()
     ap = argparse.ArgumentParser(description="Re-identify the Tello model from flight logs")
     ap.add_argument("runs", nargs="*", help="log folders (default: newest live flights)")
     ap.add_argument("--last", type=int, default=1, help="number of newest live flights to use")

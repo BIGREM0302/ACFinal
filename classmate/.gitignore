@@ -1,0 +1,22 @@
+# Local recordings and analysis outputs
+/logs/
+/laser/logs/
+/laser/sim_results/
+/laser/pad_reference.npz
+/laser/pad_reference.tmp
+/laser/alignment.yaml
+*.avi
+/latest_exp/
+*.mp4
+*.mat
+*.html
+
+# Python cache & environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS metadata
+Thumbs.db
+.DS_Store

@@ -1,0 +1,5 @@
+# 對照實驗（A、B 組）固定使用的設定：和 2026-12-25 第一輪實飛完全相同。正式飛行（run_final.bat）和 C1 不會用到這個檔。
+# 正式版後來改過離板控制和多飛的距離，如果 A、B 組也跟著改，第一輪和第二輪就不能放在一起比較。
+controller:
+  gap_hold: {enabled: true, ref_cm: 65.0, kp: 0.7, ki: 0.12, kd: 0.25, max_speed_cm_s: 16.0, max_rc_away: 30, max_rc_toward: 14, slew_rc_s: 60.0}
+  predictive: {overshoot_cm: 15.0}

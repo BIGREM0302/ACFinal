@@ -31,6 +31,45 @@ PHASE_NAMES = {
 }
 
 
+class GapController:
+    """Holds the distance between drone and board with the pitch axis: PI velocity demand + inverse of the static response.
+
+    Both drones drift toward the board by 6 cm/s all the time (measured on 2026-12-25, 12 flights). A plain P controller
+    ends up 30 cm too close to the board; the integrator starts with the known drift and learns the rest.
+    """
+
+    def __init__(self, cfg: Dict[str, Any]):
+        g = cfg["controller"].get("gap_hold", {})
+        m = cfg.get("tello_model", {}).get("y", {})
+        self.enabled = bool(g.get("enabled", False))
+        self.ref = float(g.get("ref_cm", 65.0))
+        self.kp, self.ki, self.kd = float(g.get("kp", 0.7)), float(g.get("ki", 0.12)), float(g.get("kd", 0.25))
+        self.v_max = float(g.get("max_speed_cm_s", 16.0))
+        self.out, self.into = float(g.get("max_rc_away", 30.0)), float(g.get("max_rc_toward", 14.0))
+        self.slew = float(g.get("slew_rc_s", 60.0))
+        self.gain, self.dz = float(m.get("gain", 1.2)), float(m.get("deadzone_rc", 3.7))
+        self.drift = float(m.get("drift_cm_s", 6.0))   # steady drift toward the board [cm/s]
+        push = g.get("push_per_speed") or {}           # flying right or up pushes toward the board, left or down away from it
+        self.push = float(push.get("right", 0.0)), float(push.get("up", 0.0))
+        self.near, self.v_near = float(g.get("near_cm", 0.0)), float(g.get("max_speed_near_cm_s", self.v_max))
+        self.reset()
+
+    def reset(self) -> None:
+        self.i, self.u = self.drift, 0.0
+
+    def step(self, gap: float, rate: float, dt: float, right: float = 0.0, up: float = 0.0) -> float:
+        """Pitch RC, + = toward the board. right, up = present speed along the board [cm/s]."""
+        e = self.ref - gap                              # + = too close
+        v_away = self.v_near if gap < self.near else self.v_max
+        v = max(-self.v_max, min(v_away, self.kp * e - self.kd * rate))
+        self.i = max(-6.0, min(22.0, self.i + self.ki * max(-25.0, min(25.0, e)) * dt))
+        w = v + self.i + max(-8.0, min(8.0, self.push[0] * right + self.push[1] * up))  # demanded speed away from the board
+        u = -(w / self.gain + self.dz * math.tanh(w / 2.5))
+        u = max(-self.out, min(self.into, u))
+        self.u += max(-self.slew * dt, min(self.slew * dt, u - self.u))
+        return self.u
+
+
 class MissionManager:
     """Coordinates state transitions, setpoint selection, and X/Z PIDF control."""
 
@@ -100,6 +139,9 @@ class MissionManager:
         self.wall_lead_s = float(wgcfg.get("lead_s", 0.8))
         self.wall_max_rc = float(wgcfg.get("max_rc", 16.0))
         self.wall_max_push_cm = float(wgcfg.get("max_retreat_cm", 90.0))
+        self.gap_ctl = GapController(cfg)  # distance from the board with integral action (used when the gap is measured)
+        self.gap_cm: Optional[float] = None
+        self.gap_rate_cm_s = 0.0
         roll = cfg.get("tello_model", {}).get("x", {})  # pitch answers like roll
         self.wall_gain, self.wall_deadzone_rc = float(roll.get("gain", 1.85)), float(roll.get("deadzone_rc", 3.7))
 
@@ -206,6 +248,15 @@ class MissionManager:
             if key in lim:
                 self.rc_limits[key] = int(lim[key])
         self.rc_limits["max_z"] = self.rc_limits["max_z_up"]
+        view = float(cfg["project"].get("view_gain", 1.0))  # cm on the board per cm of flight, as seen by the camera
+        design = pcfg.get("design_gain")
+        for key, m in (("x", mx), ("z", mz)):
+            m.gain *= view
+            if design:  # kp, ki, kd belong to these plant gains: keep the loop gain when the plant model changes
+                k = float(design[key]) / m.gain
+                pcfg[key] = {n: (float(v) * k if n in ("kp", "ki", "kd", "ka") else v) for n, v in pcfg[key].items()}
+        self.loop_gains = {key: dict(pcfg[key]) for key in ("x", "z")}
+        self.models = {"x": mx, "z": mz}
         self.pc = PredictivePathController(self.waypoints_px * self.px2cm, self.ref.closed_loop, mx, mz, pcfg)
         self._guard_margin_cm_s = float(pcfg.get("guard_margin_cm_s", 8.0))
         self.emergency_up_rc = max(self.emergency_up_rc, int(pcfg.get("emergency_up_rc", 100)))
@@ -225,6 +276,8 @@ class MissionManager:
         self.depth_ref_w_px = self.depth_ref_manual if self.depth_ref_manual > 0 else None
         self.depth_w_ema = None
         self._reset_wall_guard()
+        self.gap_ctl.reset()
+        self._synced = False
         self.pid_track_x.reset()
         self.pid_track_z.reset()
         self.pid_laser_x.reset()
@@ -370,6 +423,9 @@ class MissionManager:
 
     def _compute_depth_u_y(self) -> float:
         """Pitch RC (positive = toward the wall): keep the take-off plane, but never let the drone reach the wall."""
+        if self.gap_ctl.enabled and self.gap_cm is not None:
+            v = self.pc.vel if self.pc is not None and self.pc.awake else (0.0, 0.0)  # y points down
+            return self.gap_ctl.step(self.gap_cm, self.gap_rate_cm_s, self._dt, v[0], -v[1])
         u_y = self._depth_hold_rc()
         if not self.wall_guard_enabled or self.wall_gap_cm is None:
             return u_y
@@ -643,13 +699,17 @@ class MissionManager:
         t_now: Optional[float] = None,
         raw_px: Optional[Tuple[float, float]] = None,
         wall_gap_px: Optional[float] = None,
+        gap_cm: Optional[float] = None,
+        gap_rate_cm_s: float = 0.0,
     ) -> Dict[str, Any]:
         """Advance state machine by dt and compute RC commands + telemetry.
 
         t_now  : capture time of this camera frame [s] (defaults to an internal clock advanced by dt)
         raw_px : unsmoothed centroid of this frame, None while coasting (predictive tracker does its own filtering)
         wall_gap_px : rows between the drone and its shadow on the wall, None = no shadow near the drone (wall far away)
+        gap_cm : measured distance drone - board, None = not measured (then the width of the bounding box is used)
         """
+        self.gap_cm, self.gap_rate_cm_s = gap_cm, float(gap_rate_cm_s)
         self.phase_elapsed_s += dt
         self._dt = float(dt)
         self._clock_s = float(t_now) if t_now is not None else self._clock_s + float(dt)
@@ -1088,11 +1148,23 @@ class MissionManager:
         self, dt: float, drone_px: Optional[Tuple[float, float]], meas_px: Optional[Tuple[float, float]]
     ) -> Dict[str, Any]:
         """State machine of the predictive tracker (launch -> merge -> track -> laser / align -> land)."""
+        k = self.px2cm
+        self.pc.observe(self._clock_s, None if meas_px is None else (float(meas_px[0]) * k, float(meas_px[1]) * k))
+        return self._output(dt, *self._plan(dt, drone_px))
+
+    def _join_index(self, p_cm: Tuple[float, float]) -> int:
+        """Waypoint where the drone joined the line: the lap starts there."""
+        n, w = self.num_wp, self.waypoints_px * self.px2cm
+        step = max(0.5, float(np.linalg.norm(w[1] - w[0])))
+        m = min(n // 2 - 1, int(90.0 / step))
+        idx = np.arange(-m, m + 1) % n
+        return int(idx[int(np.argmin(np.hypot(w[idx, 0] - p_cm[0], w[idx, 1] - p_cm[1])))])
+
+    def _plan(self, dt: float, drone_px: Optional[Tuple[float, float]]) -> Tuple[Any, ...]:
+        """Flight phases and control law: (u_x, u_z, target, wanted descent, nearest point, path error, land, active)."""
         pc = self.pc
         t = self._clock_s
         k = self.px2cm
-        pc.observe(t, None if meas_px is None else (float(meas_px[0]) * k, float(meas_px[1]) * k))
-
         u_x = u_z = 0.0
         ref_down = 0.0
         target_cm: Optional[Tuple[float, float]] = None
@@ -1114,6 +1186,8 @@ class MissionManager:
             if cmd.stage != "launch":
                 ref_down = pc.ref.at(pc.th, pc.ref.dr, 1)
                 self._merge_s += dt
+                if pc.full_lap and not self._synced:
+                    self.wp_idx, self._synced = self._join_index(pc.pos), True
             if drone_px is not None:
                 nearest_px, dist_px = self._nearest_on_path(drone_px)
                 err_radial_cm = dist_px * k
@@ -1123,7 +1197,10 @@ class MissionManager:
                 self.phase_elapsed_s = 0.0
             if self.phase == MissionPhase.TRACKING:
                 if self.ref.closed_loop:
-                    if cmd.finished:
+                    if cmd.finished and pc.full_lap:  # the lap is closed: land right here
+                        should_land = True
+                        self.phase = MissionPhase.LANDED
+                    elif cmd.finished:
                         self.phase = MissionPhase.LAND_ALIGN
                         self.phase_elapsed_s = 0.0
                         self.align_hold_accum_s = 0.0
@@ -1173,11 +1250,17 @@ class MissionManager:
             if self.align_hold_accum_s >= self.align_hold_s or self.phase_elapsed_s >= max_align_s:
                 should_land = True
                 self.phase = MissionPhase.LANDED
+        return u_x, u_z, target_cm, ref_down, nearest_px, err_radial_cm, should_land, active
 
+    def _output(self, dt: float, u_x: float, u_z: float, target_cm: Optional[Tuple[float, float]], ref_down: float,
+                nearest_px: Optional[Tuple[float, float]], err_radial_cm: float, should_land: bool, active: bool) -> Dict[str, Any]:
+        """Safety limits, conversion to rc and the record of this step."""
+        pc, t, k = self.pc, self._clock_s, self.px2cm
         err_x_cm = target_cm[0] - pc.ox.p if target_cm is not None else 0.0
         err_z_cm = target_cm[1] - pc.oz.p if target_cm is not None else 0.0
         self._vx_est_cm_s = pc.ox.vel
         self._vz_est_cm_s, slip = pc.sink_rate()
+        emergency = False
         if should_land:
             rc = (0, 0, 0, 0)
         elif active and target_cm is not None:
@@ -1219,5 +1302,7 @@ class MissionManager:
             "est_vx_cm_s": pc.ox.vel,
             "est_vz_cm_s": self._vz_est_cm_s,
             "slip_cm_s": slip,
+            "guard": int(active and target_cm is not None and not should_land and emergency),
+            "gap_i_cm_s": self.gap_ctl.i,
             "dbg": dict(pc.dbg),
         }

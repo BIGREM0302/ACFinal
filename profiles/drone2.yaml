@@ -1,0 +1,10 @@
+# 二號機（Wi-Fi：TELLO-303252）
+# 數值由 2026-12-25 現場 6 趟實飛鑑別（實際公分；已排除貼近牆面的時段）。選單 M 會用新的飛行紀錄更新這個檔案。
+name: "Drone 2"
+label: "二號機"
+wifi: ["303252"]          # Wi-Fi 名稱中只要含有這串文字，就會自動選用這個檔案
+size_const: 4500.0
+tello_model:
+  x: {gain: 1.90, deadzone_rc: 5.0, wn: 3.05, zeta: 1.04, delay_s: 0.140, height_slope: 0.34}
+  z: {gain: 0.945, deadzone_rc: 11.0, wn: 4.70, zeta: 0.71, delay_s: 0.052, height_slope: 0.0}
+  y: {gain: 1.15, deadzone_rc: 3.7, drift_cm_s: 6.8}

@@ -30,6 +30,7 @@ class SceneReference:
     obstacle_bbox: Optional[Tuple[int, int, int, int]] = None
     circle_params: Optional[Tuple[float, float, float]] = None  # optional (cx, cy, r_px) if circular
     notes: List[str] = field(default_factory=list)
+    found: bool = True  # False = no closed red line in the picture, the way points are only a stand-in: never fly them
 
 
 def normalize_mode(mode: str) -> str:
@@ -685,6 +686,7 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
             red_mask=red_mask,
             circle_params=(float(cx), float(cy), float(r_mid)),
             notes=notes,
+            found=False,
         )
 
     # Theme 2: Open S-track + Blue squares (B & C) + Black obstacle
@@ -963,3 +965,15 @@ def generate_synthetic_wall(mode: str, width: int = 1280, height: int = 720) -> 
             -1,
         )
     return img
+
+
+def line_problem(frame: np.ndarray, cfg: Dict[str, Any], line_px: Optional[np.ndarray], tol_px: float = 6.0) -> Optional[str]:
+    """Is the calibrated line really on the line of this picture? None = yes, "covered" = line not completely visible, "moved"."""
+    ref = extract_scene_reference(frame, cfg)
+    if not ref.found:
+        return "covered"
+    if line_px is None:
+        return None
+    a, b = np.asarray(ref.waypoints_px, float), np.asarray(line_px, float)
+    d = np.hypot(a[:, None, 0] - b[None, :, 0], a[:, None, 1] - b[None, :, 1])
+    return "moved" if max(d.min(1).mean(), d.min(0).mean()) > tol_px else None

@@ -1,0 +1,11 @@
+# 報告 Q1 用的對照實驗：只改控制器的一個部分，其餘完全相同。數值會乘上或取代 config.yaml 的設定。
+# 這些組合都先在模擬中確認過不會失控；實飛請一律用「安全」速度。
+full:      {label: "完整控制器（對照組）"}
+no_ff:     {label: "拿掉前饋", feedforward: 0.0}
+no_pred:   {label: "拿掉延遲補償（預測）", delay_compensation: false}
+kp_low:    {label: "Kp 減半", scale: {kp: 0.5}}
+kp_high:   {label: "Kp 1.4 倍", scale: {kp: 1.4}}
+no_ki:     {label: "拿掉 Ki 與漂移補償", scale: {ki: 0.0, kw: 0.0}}
+ki_high:   {label: "Ki 4 倍", scale: {ki: 4.0}}
+no_kd:     {label: "拿掉 Kd", scale: {kd: 0.0}}
+no_adapt:  {label: "拿掉線上增益調整", adapt: {x: 0.0, z: 0.0}}

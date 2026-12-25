@@ -62,7 +62,12 @@ class TwinParams:
     hover_dx: float = 3.0
     hover_dy: float = -18.0
     z_soft_s: float = 1.2
+    hover_top: float = 0.0       # > 0: take-off as measured on 2026-12-25: up to this height [cm], then slowly down ...
+    hover_end: float = 78.0      # ... to this one
+    hover_tau: float = 1.6
     # Geometry
+    push_x: float = 0.0          # speed toward the board per cm/s to the right and upward (2026-12-25)
+    push_up: float = 0.0
     wall_gap: float = 50.0
     cam_dist: float = 450.0
     body_w: float = 17.0
@@ -98,6 +103,27 @@ def random_params(rng: np.random.Generator, level: float = 1.0, base: TwinParams
         hover_dy=float(rng.uniform(-28, -8)), wall_gap=float(rng.uniform(35, 90)), pkt_loss=0.03 * level,
         net_jitter=0.012 * level, k_curve=float(rng.uniform(-0.25, 0.25)) * level,
         yaw=math.radians(n(5.0)), shadow_range=float(rng.uniform(26.0, 40.0)),
+    )
+
+
+def board_params(rng: np.random.Generator, drone: int = 1, level: float = 1.0) -> TwinParams:
+    """Both drones as flown on 2026-12-25 in real centimetres, with the spread between the flights (level = 1)."""
+
+    def n(s: float) -> float:
+        return float(np.clip(rng.normal(0.0, 1.0), -2.0, 2.0)) * s * level
+
+    d1 = drone == 1
+    weak = rng.random() < 0.15 * min(1.0, level)  # weak take-off: 2 of 12 flights only got 50 cm high and sank again
+    return TwinParams(
+        kx=(1.86 if d1 else 1.90) * math.exp(n(0.09)), kx_slope=(0.29 if d1 else 0.34) + n(0.06), dbx=max(1.0, (4.5 if d1 else 5.0) + n(0.9)),
+        wx=(2.90 if d1 else 3.05) * (1 + n(0.08)), zx=(0.91 if d1 else 1.04) * (1 + n(0.08)), taux=max(0.03, 0.091 + n(0.018)),
+        bx=(1.3 if d1 else -0.8) + n(2.2), kz=0.945 * (1 + n(0.06)), dbz=11.0 + n(1.3), wz=(5.2 if d1 else 4.7) * (1 + n(0.10)),
+        zz=(0.98 if d1 else 0.71) * (1 + n(0.10)), tauz=max(0.01, (0.040 if d1 else 0.052) + n(0.012)), bz=-0.3 + n(0.8),
+        ky=(1.27 if d1 else 1.15) * (1 + n(0.15)), by=6.5 + n(2.0), yaw=math.radians(n(4.0)), dvy=4.0, tcy=1.0,
+        t_wake=float(np.clip(rng.normal(3.3, 0.45), 2.6, 4.4)), hover_dx=float(rng.uniform(-6, 6)) * level,
+        hover_top=float(rng.uniform(48, 58)) if weak else float(rng.uniform(90, 108)), hover_end=float(rng.uniform(18, 30)) if weak else float(rng.uniform(72, 84)),
+        hover_tau=0.7 if weak else 1.6, push_x=0.11 + n(0.05), push_up=0.09 + n(0.04), wall_gap=65.0 + n(4.0), cam_dist=430.0, body_w=17.5,
+        pkt_loss=0.02 * level, net_jitter=0.008 * level, k_curve=float(rng.uniform(-0.2, 0.2)) * level, shadow_range=float(rng.uniform(26.0, 40.0)),
     )
 
 
@@ -203,7 +229,11 @@ class TelloTwin:
                 continue
             if t < p.t_wake:  # take-off routine: climbs to its own hover height and ignores rc
                 k = min(1.0, (t - p.lift_s) / 0.25)
-                self.vz = -k * (self.y - self.y_hover) / 0.42
+                goal = self.y_hover
+                if p.hover_top > 0.0:
+                    top = p.lift_s + 1.35
+                    goal = self.floor - (p.hover_end + (p.hover_top - p.hover_end) * math.exp(-max(0.0, t - top) / p.hover_tau))
+                self.vz = -k * (self.y - goal) / 0.42
                 self.vx = 0.5 * self.dx
                 self.x += self.vx * h
                 self.y += self.vz * h
@@ -217,12 +247,14 @@ class TelloTwin:
             if p.k_curve:
                 w = _curved(w, p.k_curve)
             soft = min(1.0, 0.35 + 0.65 * (t - p.t_wake) / max(1e-3, p.z_soft_s))
+            if p.hover_top > 0.0 and p.hover_top < 60.0 and t < p.t_wake + 1.2:  # weak take-off: the firmware still climbs by itself
+                soft *= 0.7
             self.vx = self.lx.step(w + p.bx) + self.dx
             self.vz = self.lz.step(soft * p.kz * _dead_zone(-c, p.dbz) + p.bz + slip) + self.dz
             vy = self.ly.step(p.ky * _dead_zone(b, p.dby) + p.by) + self.dy
             self.x += (self.vx - p.yaw * vy) * h
             self.y += self.vz * h
-            self.gap -= (vy + p.yaw * self.vx) * h
+            self.gap -= (vy + p.yaw * self.vx + p.push_x * self.vx - p.push_up * self.vz) * h
             if self.gap < self.TOUCH:
                 self.gap, self.wall_hit = self.TOUCH, True
             if self.y >= self.floor - 4.0:

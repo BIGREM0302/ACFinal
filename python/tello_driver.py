@@ -3,10 +3,11 @@
 import socket
 import threading
 import time
+from dataclasses import replace
 from typing import Dict, Any, Optional, Tuple
 import numpy as np
 
-from tello_twin import TelloTwin, random_params
+from tello_twin import TelloTwin, board_params, random_params
 
 
 class BaseDroneDriver:
@@ -44,6 +45,11 @@ class BaseDroneDriver:
 class TelloUDPDriver(BaseDroneDriver):
     """Direct Tello SDK 3.0 UDP driver (Port 8889 commands + Port 8890 telemetry)."""
 
+    LAND_TIMEOUT_S = 25.0   # longer than the 15 s after which the firmware lands by itself
+    FLOOR_TOF_CM = 15       # the range finder shows 10 cm when the drone stands
+    NO_TAKEOFF_S = 5.0      # still on the floor after this time: it will not take off (45 flights left the floor within 2.1 s)
+    RELAND_S, RELAND_STILL_S = 3.0, 1.8   # repeat "land" only after this time, and when nothing has moved for this long
+
     def __init__(self, cfg: Dict[str, Any]):
         dcfg = cfg["drone"]
         self.ip = str(dcfg.get("ip", "192.168.10.1"))
@@ -80,6 +86,12 @@ class TelloUDPDriver(BaseDroneDriver):
         self._abort = False                # landing or motor stop requested: the take-off thread must let go of the socket
         self._cut = False                  # motors stopped by emergency(): nothing left to land
         self._t_state = -1e9               # arrival time of the newest telemetry packet
+        self._packets = 0                  # number of telemetry packets so far
+        self.landed = False                # confirmed by the range finder (or by the reply when telemetry is lost)
+        self.landing = False               # land() is running
+        self.takeoff_reply: Optional[str] = None  # last answer to "takeoff"
+        self.land_log: list = []           # (seconds since "land", h, tof) for the log
+        self.events: list = []             # (time, text): every command and reply except rc, for the log
 
     def connect(self) -> bool:
         # Check if PC has an IP on the Tello subnet (192.168.10.x) when using default IP
@@ -163,6 +175,7 @@ class TelloUDPDriver(BaseDroneDriver):
                         self._state.update(parsed)
                         self._state["connected"] = True
                         self._t_state = time.perf_counter()
+                        self._packets += 1
             except socket.timeout:
                 continue
             except OSError:
@@ -265,7 +278,9 @@ class TelloUDPDriver(BaseDroneDriver):
         self.takeoff_pending = True
         self._takeoff_ok = None
         self._takeoff_ok_s = float("nan")
+        self.takeoff_reply = None
         self._abort = self._cut = False
+        self._note("takeoff")
 
         def _worker() -> None:
             try:
@@ -296,11 +311,13 @@ class TelloUDPDriver(BaseDroneDriver):
                     resp: Optional[str] = None
                     early_handed = False
                     try:
-                        while self._running and not self._abort and (time.perf_counter() - t0) < 8.5:
+                        while self._running and not self._abort and (time.perf_counter() - t0) < 12.0:  # slow starts took up to 8.8 s
                             try:
                                 data, _ = self.cmd_sock.recvfrom(1024)
                                 resp = data.decode("utf-8", errors="ignore").strip()
                                 self._takeoff_ok_s = time.perf_counter() - t0
+                                self.takeoff_reply = resp
+                                self._note("reply " + resp)
                                 break
                             except socket.timeout:
                                 pass
@@ -314,7 +331,11 @@ class TelloUDPDriver(BaseDroneDriver):
                                 if self._airborne():
                                     self.is_flying = True
                                     early_handed = True
+                                    self._note(f"hand-over h={self._heights()[0]} tof={self._heights()[1]}")
                                     print(f"[Tello] 升空偵測 h={self._height()}cm (t={elapsed_to:.2f}s)，提前接手 RC 控制！")
+                                elif elapsed_to >= self.NO_TAKEOFF_S and self._heights()[0] is not None:   # fresh telemetry: it stands
+                                    self._note(f"no take-off, no answer; telemetry alive h={self._heights()[0]} tof={self._heights()[1]}")
+                                    break
                     finally:
                         try:
                             self.cmd_sock.settimeout(old_to)
@@ -327,6 +348,8 @@ class TelloUDPDriver(BaseDroneDriver):
                 if ok:
                     self.is_flying = True
                 self._takeoff_ok = ok
+                if not ok and resp is None and self._heights()[0] is None:
+                    self._note("no take-off seen; telemetry lost")
                 print(f"[Tello] takeoff 完成：resp={resp}, early={early_handed}, is_flying={self.is_flying}")
             finally:
                 self.takeoff_pending = False
@@ -343,6 +366,17 @@ class TelloUDPDriver(BaseDroneDriver):
             except OSError:
                 pass
 
+    def _note(self, text: str) -> None:
+        self.events.append((time.perf_counter(), text))
+
+    def _heights(self) -> Tuple[Optional[int], Optional[int]]:
+        """(height, range finder) [cm] of a fresh telemetry packet, otherwise (None, None)."""
+        with self._state_lock:
+            if time.perf_counter() - self._t_state > 1.0:
+                return None, None
+            tof = int(self._state.get("tof", 0) or 0)
+            return int(self._state.get("h", 0) or 0), tof if 0 < tof < 500 else 500
+
     def _height(self) -> Optional[int]:
         """Height from the telemetry [cm], None when no fresh packet is available."""
         with self._state_lock:
@@ -354,58 +388,82 @@ class TelloUDPDriver(BaseDroneDriver):
             return int(self._state.get("h", 0)) >= 30 or 40 <= int(self._state.get("tof", 0)) <= 400
 
     def land(self) -> bool:
-        """Land at once, even during take-off; repeats the command until the drone sinks (packet lost or refused).
+        """Land at once, even during take-off, and return only when the drone stands on the floor.
 
-        Only changes of the reported height are used, because its absolute value can be 40 cm too low."""
+        A second "land" during the descent CANCELS the landing and the drone hovers (4 of 17 flights on 2026-12-25), and
+        it needs about 1.2 s before it starts to sink. So the command is repeated only when the drone clearly stays where
+        it is. "h" comes in steps of 10 cm and may be 40 cm too low; the range finder "tof" tells floor from hover.
+        """
         starting = self.takeoff_pending  # still on the way up: "height 0" does not mean that it stays on the ground
         self.is_flying = False
         self.takeoff_pending = False
         self._abort = True
+        self.landed, self.landing = False, True
         self.send_rc(0, 0, 0, 0)
         time.sleep(0.05)
         print("[Tello] 發送 land 指令...")
         self._send_now(b"land")
-        t0 = time.perf_counter()
-        old_reply = self._takeoff_ok_s != self._takeoff_ok_s  # the reply to "takeoff" may still arrive
-        high: Optional[int] = None  # highest and then lowest height since the command
-        low, t_low, t_next, resp = 0, t0, t0 + 1.5, None
+        self._note("land")
+        t0 = t_cmd = time.perf_counter()
+        wait_takeoff_ok = self._takeoff_ok_s != self._takeoff_ok_s  # the reply to "takeoff" may still arrive
+        ok_at: Optional[float] = None    # reply "ok" that belongs to "land"
+        ref: Optional[Tuple[float, float]] = None  # (h, tof) of the last clear movement
+        t_move, sank, resp, h, tof = t0, False, None, None, None
         with self._cmd_lock:
             sock = self.cmd_sock
             if sock is None:
+                self.landing = False
                 return False
-            sock.settimeout(0.1)
-            while self._running and not self._cut and time.perf_counter() - t0 < 12.0:
+            sock.settimeout(0.05)
+            while self._running and not self._cut and time.perf_counter() - t0 < self.LAND_TIMEOUT_S:
                 try:
                     resp = sock.recvfrom(1024)[0].decode("utf-8", errors="ignore").strip()
+                    self._note("reply " + resp)
                 except socket.timeout:
                     resp = None
                 except OSError:
                     break
-                now, h, reply = time.perf_counter(), self._height(), (resp or "").lower()
-                if h is not None and (high is None or h > high):
-                    high, low, t_low = h, h, now
-                elif h is not None and h < low:
-                    low, t_low = h, now
-                sank = high is not None and high - low >= 20
-                if "ok" in reply and old_reply and high is not None and not sank:
-                    old_reply, reply = False, ""  # this one belongs to "takeoff"
-                if "ok" in reply or (sank and now - t_low > 1.2):
-                    self.touchdown_s = (t_low if sank else now) - t0
-                    resp = resp if "ok" in reply else "ok (高度已停止下降)"
+                now, reply = time.perf_counter(), (resp or "").lower()
+                h, tof = self._heights()
+                if h is not None:
+                    self.land_log.append((round(now - t0, 3), h, tof))
+                    if ref is None:
+                        ref = (h, tof)
+                    elif h > ref[0] or tof > ref[1]:        # still climbing out of the last movement
+                        ref = (max(h, ref[0]), max(tof, ref[1])) if not sank else (h, tof)
+                        t_move = now
+                    elif ref[0] - h >= 10 or ref[1] - tof >= 5:
+                        ref, t_move, sank = (h, tof), now, True
+                still = now - t_move
+                low = tof is not None and tof <= self.FLOOR_TOF_CM
+                if "ok" in reply:
+                    if wait_takeoff_ok and not sank and now - t0 < 1.0:
+                        wait_takeoff_ok = False             # this one belongs to "takeoff"
+                    else:
+                        ok_at = now
+                # On the floor: the range finder says so, or (without a fresh packet) the reply to "land"
+                if (low and (ok_at is not None or still > 0.8) and (sank or now - t0 > 2.0)) or (
+                        ok_at is not None and tof is None and now - ok_at > 0.5):
+                    self.landed = True
+                    self.touchdown_s = (t_move if sank else now) - t0
                     break
-                if not sank and not self._airborne() and (now - t0 > 8.0 if starting else "error" in reply or now - t0 > 4.0):
-                    break  # it was on the ground already
-                if now >= t_next:
-                    if not sank:
-                        print("[Tello] 尚未下降，重送 land 指令...")
-                        self._send_now(b"land")
-                    t_next = now + 1.5
+                if starting and not self._airborne() and now - t0 > 8.0:
+                    break                                   # it never left the ground
+                # Not a movement for a long time although it is in the air: the command was lost, refused or cancelled
+                if still > self.RELAND_STILL_S and not low and now - t_cmd > (self.RELAND_S if tof is not None else 8.0):
+                    print(f"[Tello] 飛機停在半空（ToF {tof} cm），重送 land 指令...")
+                    self._send_now(b"land")
+                    self._note("land again")
+                    t_cmd = t_move = now
+                    ok_at = None
             try:
                 sock.settimeout(1.5)
             except OSError:
                 pass
-        print(f"[Tello] land 回應：{resp}")
-        return resp is not None and "ok" in resp.lower()
+        self.landing = False
+        self._note("landed" if self.landed else "landing not confirmed")
+        print("[Tello] 已落地。" if self.landed else f"[Tello] 警告：無法確認已落地（ToF {tof} cm），請目視確認！")
+        return self.landed
 
     def emergency(self) -> None:
         print("[Tello] !!! 緊急斷電 emergency !!!")
@@ -438,8 +496,10 @@ class TelloUDPDriver(BaseDroneDriver):
     def get_state(self) -> Dict[str, Any]:
         with self._state_lock:
             st = dict(self._state)
+            st["packet_id"], st["state_age_s"] = self._packets, time.perf_counter() - self._t_state
         st["takeoff_pending"] = self.takeoff_pending
         st["takeoff_ok_s"] = self._takeoff_ok_s
+        st["landing"] = self.landing
         return st
 
     def close(self) -> None:
@@ -642,19 +702,30 @@ class TwinTelloDriver(SimulatedTelloDriver):
         self._path = np.array([[0.0, 195.0]])
         self._floor = 255.0
         self._twin: Optional[TelloTwin] = None
+        self._board: Optional[Tuple[float, Any]] = None
         self._t0 = 0.0
 
     def set_scene(self, path_cm: np.ndarray, frame_h_cm: float) -> None:
         self._path = np.asarray(path_cm, dtype=np.float64)
         self._floor = max(float(self._path[:, 1].max()) + 25.0, min(float(self._path[:, 1].max()) + 60.0, float(frame_h_cm) - 6.0))
 
+    def set_board_scene(self, launch_x_cm: float, cam: Any) -> None:
+        """Real centimetres in front of the board (floor = 0, y down) with the spread seen on 2026-12-25."""
+        self._board = (float(launch_x_cm), cam)
+        self._params = board_params(self._rng, 2 if self.cfg["project"].get("drone") == "drone2" else 1,
+                                    float(self.cfg["lab1_lab3_reference"].get("sim_twin_spread", 0.6)))
+        self._params = replace(self._params, cam_dist=cam.distance)
+        self._floor = 0.0
+
     def takeoff(self) -> bool:
         self.takeoff_async()
         return True
 
     def takeoff_async(self, initial_up_cm: int = 0) -> None:
-        start = (float(self._path[0, 0]), float(self._path[0, 1]))
-        self._twin = TelloTwin(self._params, start, self._floor, float(self._path[:, 1].max()), self._rng)
+        start, low = (float(self._path[0, 0]), float(self._path[0, 1])), float(self._path[:, 1].max())
+        if self._board is not None:
+            start, low = (self._board[0], -60.0), -60.0
+        self._twin = TelloTwin(self._params, start, self._floor, low, self._rng)
         self._t0 = time.perf_counter()
         self.takeoff_pending = True
         self.is_flying = False
@@ -684,6 +755,9 @@ class TwinTelloDriver(SimulatedTelloDriver):
     def apparent_width_cm(self) -> float:
         return self._twin.apparent_width_cm() if self._twin is not None else 17.0
 
+    def gap_cm(self) -> float:
+        return self._twin.gap if self._twin is not None else 65.0
+
     def shadow_offset_cm(self) -> Optional[float]:
         return self._twin.shadow_offset_cm() if self._twin is not None else None
 
@@ -694,6 +768,6 @@ class TwinTelloDriver(SimulatedTelloDriver):
         st = super().get_state()
         if self._twin is not None:
             h = int(round(max(0.0, self._floor - self._twin.y) / 10.0)) * 10
-            st.update(h=h, tof=int(max(10.0, self._floor - self._twin.y)), vgx=int(self._twin.vx / 10.0), vgz=int(self._twin.vz / 10.0))
+            st.update(h=h, tof=int(max(10.0, self._floor - self._twin.y)), packet_id=int((time.perf_counter() - self._t0) * 10.0), vgx=int(self._twin.vx / 10.0), vgz=int(self._twin.vz / 10.0))
         st["takeoff_pending"] = self.takeoff_pending
         return st
