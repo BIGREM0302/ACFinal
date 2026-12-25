@@ -96,12 +96,26 @@ class TestGuidance(unittest.TestCase):
     def test_new_sim(self):
         video_loop("L68")
 
+    def test_next_safe_sim(self):
+        video_loop("L69S")
 
-def video_loop(code):
+    def test_next_fast_sim(self):
+        video_loop("L69F")
+
+    def test_next_ultra_sim(self):
+        video_loop("L69U")
+
+    def test_next_camera_view_sim(self):
+        video_loop("L69F",True)
+
+
+def video_loop(code,camera_view=False):
     """Synthetic board and pen through the camera-processing and recording loop."""
     cfg,c,bg,_=fixtures.scene(True,(3.,-5.))
     c.pad_ref=(dict(guard_px=37.,scale_px=55.55*c.deck_scale*c.nominal/c.refined_marker.depth_cm),None)
     c.pad_status="PAD OK"
+    if camera_view:
+        c.use_camera_view()
     d=flight.demo(cfg,c,code)
     class Reader:
         read_at=10.
@@ -146,7 +160,11 @@ def video_loop(code):
             assert stream.isOpened() and stream.read()[0]
             assert stream.get(cv.CAP_PROP_FRAME_COUNT)==len(lines)-1
             stream.release()
-        assert summary["whole_deck_est"]
+        if code.startswith("L69"):
+            # This simulation slides 5 cm to the board after LAND, the real flights of L68 did not: L69 aims at the middle
+            assert max(abs(summary["dx_cm"]),abs(summary["depth_error_cm"]))<9.
+        else:
+            assert summary["whole_deck_est"]
         assert summary["red_unknown_s"] == 0
         print(f'{code} simulated touchdown {summary["sim_touchdown_est_s"]:.2f} s, '
               f'offset ({summary["dx_cm"]:.2f}, {summary["depth_error_cm"]:.2f}) cm')

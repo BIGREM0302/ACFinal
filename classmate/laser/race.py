@@ -1,14 +1,15 @@
 """Laser course feedback. The only source of B-C targets is Guide.observe."""
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import numpy as np
 
 from course import Course
-from depth_axis import DepthAxis, size_at_nominal
+from depth_axis import DepthAxis, WideDepthAxis, size_at_nominal
 from landing_motion import LandingMotion
 from pad_control import PadControl
 from pad_edges import PadBelief, PadEdges
+from red_line import RedLine
 from early_lap import EarlyLap
 from mission_manager import MissionPhase
 from square_mission import MissionManager
@@ -64,6 +65,15 @@ class Profile:
     far_side_growth: float = 0.       # the drone looks wider by this part on the left side (C, platform)
     pad_sigma_cm: float = 5.          # how well the place of the platform is known before the range finder sees it
     wake_start: bool = False          # first bar: the drone ignores commands for about 0.5 s, do not count them
+    # L69: the clock stops in C, the landing has 20 s after that. Three paces: S = as L68, F = fast, U = ultra
+    pace: str = ""
+    wide_depth: bool = False          # distance control that also works far from the line, see depth_axis.WideDepthAxis
+    flow_B: bool = False              # do not stop in B when the pointer already shows the way on
+    light_memory_s: float = 1.2       # light in B this long before the drone comes still counts, it covers the dot itself
+    red_line: dict = None             # speeds of the path controller for the red section, None = corner by corner as L68
+    corner_lead_cm: float = 4.        # corner above the black block: how much of the expected way counts as flown
+    speed_C: tuple = (50., 36.)       # above C [cm/s]: distance to the board settled, not settled
+    calm_land: bool = False           # stand still above the middle of the platform before LAND, less strict only after a while
 
 
 PROFILES = {"L63": Profile(), "L65": Profile(landing_y=True, quick_pad=True),
@@ -76,6 +86,18 @@ PROFILES = {"L63": Profile(), "L65": Profile(landing_y=True, quick_pad=True),
                            steady_land=True, corner_push_cm=8., pad_slide_cm=5., dwell_s=.3, wait_height=34.,
                            low_height=26., low_tolerance=10., rest_cm=(4.,7.), land_speed=9., wake_start=True,
                            drone_cm=17.7, far_side_growth=.025, pad_sigma_cm=9.)}
+# L69 = L68 with the distance control repaired and a calm landing. The paces F and U also fly faster.
+PROFILES["L69S"] = replace(PROFILES["L68"], pace="SAFE", wide_depth=True, light_memory_s=4., calm_land=True, pad_slide_cm=-1.,
+                           dwell_s=.8, rest_cm=(3.,5.), land_speed=6., align_max_s=11.)
+PROFILES["L69F"] = replace(PROFILES["L69S"], pace="FAST", flow_B=True, corner_lead_cm=12., guide_kp_scale=1.7, light_limits=(52,56),
+                           speed_C=(58.,44.),
+                           red_line=dict(cruise_vx_cm_s=62., climb_cm_s=56., descent_cm_s=30., accel_tangent_cm_s2=90.,
+                                         accel_corner_cm_s2=90., finish_speed_cm_s=46., launch_speed_cm_s=70., path_smooth_cm=4.5,
+                                         rc_limits=dict(max_x=62, max_z_up=84, max_z_down=50)))
+PROFILES["L69U"] = replace(PROFILES["L69F"], pace="ULTRA", descent_limit=70, side_limit=70, side_rate=72.,
+                           red_line=dict(cruise_vx_cm_s=78., climb_cm_s=64., descent_cm_s=30., accel_tangent_cm_s2=130.,
+                                         accel_corner_cm_s2=130., finish_speed_cm_s=50., launch_speed_cm_s=80., path_smooth_cm=5.,
+                                         rc_limits=dict(max_x=76, max_z_up=96, max_z_down=50)))
 PLACEMENT_SHIFT_CM=-2.
 
 
@@ -155,7 +177,7 @@ class Guide:
             target=.25*q+.75*c.C
         self.path.append(target)
 
-    def aim(self,p,preview,predicted_x=None):
+    def aim(self,p,preview,predicted_x=None,lead=4.):
         if not self.path:
             return self.c.B.copy()
         c=self.c
@@ -182,7 +204,7 @@ class Guide:
         # the guards clear during throttle latency. Keep measured clearance.
         start=p.copy()
         if preview>40 and predicted_x is not None:
-            start[0]+=np.clip((predicted_x-p[0])*.5,-4.,4.)
+            start[0]+=np.clip((predicted_x-p[0])*(.5 if lead<=4. else 1.),-lead,lead)
         end=self.index
         for j in range(self.index+1,min(self.index+45,len(self.path))):
             q=self.path[j]
@@ -224,6 +246,22 @@ class Guide:
         return target
 
 
+class PatientGuide(Guide):
+    """L69: a drone in front of B covers the dot. When it comes out right beside B, the way starts there too."""
+    def observe(self,t,q,body=None):
+        c=self.c
+        if (not self.path and q is not None and body is not None and c.in_box(body,c.B)
+                and not c.in_box(q,c.B) and np.linalg.norm(q-c.B)<30.):
+            self.votes=self.votes+1 if 0<t-self.vote_at<=.16 else 1
+            self.vote_at=t
+            if self.votes>=4:
+                self.raw.append(c.B.copy())
+                self.path.append(c.B.copy())
+                self.last=t
+            return
+        super().observe(t,q)
+
+
 class Race:
     def __init__(self,cfg,c:Course,code):
         self.c,self.code,self.tune=c,code,PROFILES[code]
@@ -236,9 +274,9 @@ class Race:
         self.axes=[DelayedAxis(opt["model"][i],lim[key],opt["kp"][i],opt["damping"][i],
                               opt["brake"][i],opt["smooth"][i])
                    for i,key in enumerate(("max_x","max_z"))]
-        self.guide=Guide(c)
+        self.guide=PatientGuide(c) if self.tune.wide_depth else Guide(c)
         self.tracking_kp=self.axes[0].kp
-        self.early_spots=deque(maxlen=50)
+        self.early_spots=deque(maxlen=150 if self.tune.light_memory_s>1.2 else 50)
         self.buffered=0
         self.approach=False
         self.transit=False
@@ -279,7 +317,7 @@ class Race:
         if self.tune.drone_cm:
             self.pad.scale=size_at_nominal(c,self.tune.drone_cm,self.deck_ref)
         self.landing_motion=LandingMotion()
-        self.axis=DepthAxis(self,cfg)
+        self.axis=(WideDepthAxis if self.tune.wide_depth else DepthAxis)(self,cfg)
         self.edges=None
         two=str(cfg["project"].get("session_id") or "").endswith("drone2")
         self.depth_push=self.tune.depth_push[two] if self.tune.depth_push else ()
@@ -296,6 +334,8 @@ class Race:
             # of 25 Dec show 60 cm/s. Used until the end of LEFT, the other legs keep their tuned model.
             self.axes[0].minus=1.3
         self.align_max=self.tune.align_max_s or self.limits["max_align_time_s"]
+        self.line=RedLine(c,two,self.tune.red_line) if self.tune.red_line else None
+        self.pass_B=self.line is not None       # the planned line goes on straight through B
         self.deck_ref=self.axis.scale
 
     def switch(self,t,phase):
@@ -310,7 +350,7 @@ class Race:
             # Consume only recorded light, once. Body confirmation at B is
             # still required before a GUIDE command can be issued.
             for stamp,q in self.early_spots:
-                if 0<=t-stamp<=1.2:
+                if 0<=t-stamp<=self.tune.light_memory_s:
                     self.guide.observe(stamp,q)
             self.buffered=len(self.guide.path)
             self.early_spots.clear()
@@ -320,8 +360,11 @@ class Race:
         c=self.c
         speed=self.tune.red_speed
         v=c.vertices
+        if self.line and self.phase in ("LEFT","UP2","RIGHT"):
+            while self.phase!=self.line.leg:
+                self.switch(t,{"LEFT":"UP2","UP2":"RIGHT","RIGHT":"ARC"}[self.phase])
         # Use each actual leg before releasing the next axis. Z is negative above ground.
-        if self.phase=="UP1":
+        elif self.phase=="UP1":
             # L67: turn left at once. The firmware finishes its own climb first anyway, the rest is corrected on the way.
             if valid and abs(x-v[1,0])<(18 if self.tune.wake_start else 13) and (
                     abs(z-v[1,1])<10 or self.tune.wake_start and -14<z-v[1,1]<26):
@@ -367,13 +410,22 @@ class Race:
             self.goal[1]+=tz*min(1.,max(0.,(angle-.26)/.5))
         elif phase=="LIGHT B":
             self.goal=c.B.copy()
+            if not self.guide.path and x<c.B[0]+28.:
+                self.pass_B=False
             # Stay inside B. A measured exit direction can move the aim
             # within this box, never start GUIDE before body confirmation.
             if self.guide.path:
                 travel=self.guide.path[-1][0]-c.B[0]
                 self.goal[0]+=np.clip(travel,-8.,8.)
+                if self.tune.flow_B:
+                    # Seen dots at the height of B: the way on is known, so B is only a point on it
+                    left=min(q[0] for q in self.guide.path if abs(q[1]-c.B[1])<16.)
+                    if left<c.B[0]-14.:
+                        self.goal[0]=max(c.B[0]-45.,left)
+                    elif x<c.B[0]+28.:
+                        self.pass_B=False       # last place from where the drone can still stop in B
         elif phase=="GUIDE":
-            self.goal=self.guide.aim(p,self.tune.preview,self.axes[0].position)
+            self.goal=self.guide.aim(p,self.tune.preview,self.axes[0].position,self.tune.corner_lead_cm)
             if valid and self.guide.path:
                 self.widen_pass(p)
             speed=self.tune.light_speed
@@ -405,7 +457,8 @@ class Race:
                 # Brake a little above C, more when the distance to the board has not settled yet
                 log=self.pad.log
                 off=abs(self.axis.y-log.axis_target)+.4*abs(log.axis_speed) if log.axis_target is not None else 9.
-                speed=(speed[0],min(speed[1],50.-14.*min(1.,max(0.,(off-4.)/6.))))
+                top,low=self.tune.speed_C
+                speed=(speed[0],min(speed[1],top-(top-low)*min(1.,max(0.,(off-4.)/6.))))
         elif phase=="ALIGN":
             self.goal=self.D-[0,self.tune.low_height]
             if self.tune.steady_land:
@@ -452,10 +505,14 @@ class Race:
             return False
         if steady and not self.edges.over:
             return False
-        late=bool(t-self.events["ALIGN"]>4. and self.edges.over)
+        late=bool(t-self.events["ALIGN"]>(7. if self.tune.calm_land else 4.) and self.edges.over)
         # Where it will come to rest, not where it is: the platform leaves only 7 cm on each side of the guards
         rest=self.axis.y-log.axis_target+(.55 if steady else .35)*log.axis_speed
         return abs(rest)<self.tune.rest_cm[late] and abs(log.axis_speed)<self.tune.land_speed
+
+    @property
+    def on_line(self):
+        return self.line is not None and (self.phase in ("LEFT","UP2","RIGHT","ARC") or self.phase=="LIGHT B" and self.pass_B)
 
     @property
     def link_lost(self):
@@ -490,7 +547,11 @@ class Race:
                 if gap>c.pad:
                     q[0]=np.clip(edge+side*max(c.pad+10,gap),*c.light_limits)
                     break
-        lateral=max(c.lo[0]-p[0],p[0]-c.hi[0])
+        x=p[0]
+        if self.tune.corner_lead_cm>4.:
+            # The throttle answers later than the roll: start down when the drone will be clear, not when it is
+            x+=np.clip(self.axes[0].position-x,-self.tune.corner_lead_cm,self.tune.corner_lead_cm)
+        lateral=max(c.lo[0]-x,x-c.hi[0])
         if lateral<c.pad+1 and p[1]<c.lo[1]-.75*c.pad:
             q[1]=min(q[1],c.lo[1]-c.pad-10.)
 
@@ -528,7 +589,8 @@ class Race:
         if self.tune.drone_cm and self.ascent_width:
             d.depth_ref_w_px=self.deck_ref      # the absolute distance is known from the start
         measured=self.pad.read(self,t,dt,px,width,valid,frame,driver,observation,captured)
-        span=d._verified_width(measured if valid else None,valid)
+        span=(self.axis.gate(self,t,measured) if self.tune.wide_depth else
+              d._verified_width(measured if valid else None,valid))
         self.axis.update(self,t,dt,span,mix)
         if d.depth_ref_w_px:
             d.phase=MissionPhase.TRACKING
@@ -539,11 +601,20 @@ class Race:
             optical_ref=self.ascent_width+(self.nominal_width-self.ascent_width)*mix
         if self.axis.ready:
             optical_ref=self.axis.projection_ref(mix)
-        c.update_depth(dt,d.depth_w_ema,optical_ref,d.depth_valid and valid)
+        if self.tune.wide_depth and self.axis.ready:
+            # The projection follows the estimated distance everywhere, not only within 35 cm of the plan
+            step=min(.1,dt)
+            wanted=min(c.board_cm-15.,max(.45*c.nominal,self.axis.depth+self.axis.y))
+            c.distance+=max(-60.*step,min(60.*step,(wanted-c.distance)*(1.-math.exp(-step/.25))))
+        else:
+            c.update_depth(dt,d.depth_w_ema,optical_ref,d.depth_valid and valid)
         if self.phase=="ARC":
             self.early_spots.append((t,spot))
         if self.phase in ("LIGHT B","GUIDE"):
-            self.guide.observe(t,spot)
+            if self.tune.wide_depth:
+                self.guide.observe(t,spot,self.pos if valid else None)
+            else:
+                self.guide.observe(t,spot)
         self.rc=(0,0,0,0)
         if px is not None:
             self.pos=c.position(px)
@@ -554,6 +625,8 @@ class Race:
             if not self.land and valid:
                 limits=(self.tune.light_limits if self.phase=="GUIDE" else
                         (35,50) if self.phase in ("ALIGN","LIGHT B") else self.tune.red_limits)
+                if self.tune.flow_B and self.phase=="LIGHT B":
+                    limits=(self.tune.light_limits[0],50)
                 if self.fast_descent(self.pos):
                     limits=(limits[0],self.tune.descent_limit)
                 if self.transit:
@@ -563,13 +636,22 @@ class Race:
                 for a,limit in zip(self.axes,limits):
                     a.limit=limit
                 d.rc_limits.update(max_x=limits[0],max_z=limits[1])
+                follow=self.on_line
+                if follow:
+                    red=self.line.step(t,dt,self.pos,valid)
+                    self.goal=self.line.target
+                    d.rc_limits.update(max_x=100,max_z=100)
                 ux=self.axes[0].drive(self.goal[0],self.speed[0])
                 # The LAND checks and all logged geometric goals retain
                 # the actual height above H. Only throttle sees this lead.
                 uz=self.axes[1].drive(self.goal[1]+self.pad.log.landing_z_lead,self.speed[1])
+                if follow:
+                    ux,uz=red
                 if not self.awake:
                     uz=max(-18.,min(18.,uz))    # acts all at once when the firmware lets go
                 self.rc=d._map_xz_to_rc(ux,uz,d._compute_depth_u_y())
+                if self.tune.wide_depth and d.depth_valid:
+                    self.rc=(self.rc[0],round(self.axis.u),*self.rc[2:])     # not limited to 30
         elif self.phase=="ALIGN" and t-self.events["ALIGN"]>=self.align_max:
             self.switch(t,"LAND")
             self.events["alignment_timeout"]=True
@@ -579,4 +661,6 @@ class Race:
         self.rc_sent=self.rc
         for ax,rc in zip(self.axes,(self.rc[0],-self.rc[2])):
             ax.remember(t,rc if self.awake else 0)
+        if self.on_line:
+            self.line.sent(t,self.rc)
         return self.rc

@@ -53,13 +53,13 @@ def render(frame,r,m,mode,t,state,started,hz,notice=None):
     def path(q,col,depth=None):
         if len(q)>1:
             cv.polylines(view,[np.rint(c.pixels(q,depth)).astype(np.int32)],False,col,1,cv.LINE_AA)
-    path(c.red,(225,230,255),c.board_cm)
-    path(r.guide.raw[-400:],GREEN,c.board_cm)
+    path(c.red,(225,230,255),c.drawn_cm)
+    path(r.guide.raw[-400:],GREEN,c.drawn_cm)
     path(r.guide.path[-400:],CYAN)
     if r.guide.raw:
-        cv.circle(view,pt(c.pixels(r.guide.raw[-1],c.board_cm)),7,YELLOW,1)
+        cv.circle(view,pt(c.pixels(r.guide.raw[-1],c.drawn_cm)),7,YELLOW,1)
     for name,q in (("B",c.B),("C",c.C)):
-        u,v=pt(c.pixels(q,c.board_cm))
+        u,v=pt(c.pixels(q,c.drawn_cm))
         label(view,name,u+28,v+6,YELLOW,.65,2)
         cv.drawMarker(view,pt(c.pixels(q)),CYAN,cv.MARKER_CROSS,15,2)
     if not started:
@@ -74,7 +74,7 @@ def render(frame,r,m,mode,t,state,started,hz,notice=None):
         if r.placement is not None:
             cv.drawMarker(view,pt(r.placement),CYAN,cv.MARKER_TILTED_CROSS,16,2)
     if spot is not None:
-        cv.circle(view,pt(c.pixels(spot,c.board_cm)),10,GREEN,2)
+        cv.circle(view,pt(c.pixels(spot,c.drawn_cm)),10,GREEN,2)
     if px is not None:
         cv.circle(view,pt(px),6,(0,0,255) if valid else YELLOW,2)
     if r.started:
@@ -89,6 +89,8 @@ def render(frame,r,m,mode,t,state,started,hz,notice=None):
     label(out,phase,x,95,WHITE,.93,2)
     msg=notice or ("LASER OFF" if phase=="TAKEOFF" else feedback(r))
     label(out,msg,x,146,GREEN,.69,2)
+    pace=r.tune.pace or "AS FLOWN"
+    label(out,f"PACE {pace}  |  SCORED FROM {'BOARD' if c.view=='board' else 'CAMERA'}",x,177,YELLOW,.50,1)
     p=r.pos
     info=[f"BAT {state.get('bat','?')}%    ToF {state.get('tof','?')} cm   {hz:.1f} fps",
           f"B top {c.margin:.0f}px    Floor {c.floor_margin:.0f}px",

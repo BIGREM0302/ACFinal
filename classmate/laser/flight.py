@@ -379,7 +379,7 @@ def race_loop(cfg,cal,course,bg,live,code,driver,cam,rec,out):
                   " | verify full landing separately.",flush=True)
 
 
-def run(mode,profile,session):
+def run(mode,profile,session,view="board"):
     live=mode=="LIVE"
     code=LASER_PROFILES[profile]
     cfg=setup(live)
@@ -390,6 +390,7 @@ def run(mode,profile,session):
     cfg["project"].update(trial=code,role=profile,session_id=session,launch_edge="below_A")
     cfg["project"]["early_after_send_s"]=PROFILES[code].handoff_s
     cfg["profile"]=asdict(PROFILES[code])
+    cfg["project"]["scoring_view"]=view
     stamp=datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     folder=ROOT.parent/"logs"/f"{stamp}_laser_{profile}_{code}_{mode.lower()}"
     folder.mkdir(parents=True)
@@ -408,6 +409,8 @@ def run(mode,profile,session):
         if prepared is None:
             return
         c,aligned=prepared
+        if view=="camera":
+            c.use_camera_view()
         cfg.update(alignment=aligned,original_alignment=cal,board_lock=c.board_lock,
                    marker_check=c.marker_check)
         save_yaml(folder/"config.yaml",cfg)
@@ -430,7 +433,7 @@ def run(mode,profile,session):
         if live and bat<cfg["drone"]["min_battery_pct"]:
             raise RuntimeError(f"Preflight battery {bat}%")
         rec=Recorder(folder,bg)
-        out=dict(mode=mode,role=profile,code=code,session_id=session,reason="preflight",
+        out=dict(mode=mode,role=profile,code=code,pace=PROFILES[code].pace,view=view,session_id=session,reason="preflight",
                  board_lock=getattr(c,"board_lock",None),marker_check=c.marker_check)
         if live:
             out["body_candidate_in_background"]=c.launch_center(bg) is not None
@@ -464,10 +467,11 @@ if __name__=="__main__":
     p.add_argument("mode",choices=["SIM","LIVE","ALIGN"])
     p.add_argument("profile",nargs="?",choices=LASER_PROFILES)
     p.add_argument("session",nargs="?")
+    p.add_argument("--view",choices=["board","camera"],default="board",help="how the drone is scored: straight onto the board, or as the camera sees it")
     a=p.parse_args()
     if a.mode=="ALIGN":
         align()
     elif not a.profile or not a.session:
         p.error("Use ACFinal.cmd > T > SIM official or LIVE backup.")
     else:
-        run(a.mode,a.profile,a.session)
+        run(a.mode,a.profile,a.session,a.view)

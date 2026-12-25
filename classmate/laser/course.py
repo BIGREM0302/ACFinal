@@ -121,6 +121,25 @@ class Course(SquareGeometry):
         self.deck_scale=np.linalg.norm(self.pixels(self.C+[1.,0])-self.pixels(self.C))/2.916
         self.window = self._spot_window(g)
         self.bg_green = bg[self.window][:,:,1]
+        self.view = "board"
+        self.drawn_cm = self.board_cm       # distance at which the geometry above lies in the picture
+
+    def use_camera_view(self):
+        """Fly so that the drone covers the line in the camera picture, instead of being straight in front of it.
+
+        The drone is nearer to the camera than the board, so the picture shows it farther out than it is. Every place of the
+        course moves toward the point opposite the camera by the same ratio. The platform is a real object and stays.
+        """
+        k = self.nominal/self.board_cm
+        for name in ("B","C","lo","hi","center","vertices","arc","red"):
+            setattr(self,name,self.foot+(getattr(self,name)-self.foot)*k)
+        self.start_x = float(self.vertices[0,0])
+        self.r *= k
+        self.blue *= k
+        self.seg = np.diff(self.red,axis=0)
+        self.seg2 = (self.seg**2).sum(1)
+        self.view = "camera"
+        self.drawn_cm = self.nominal
 
     def launch_center(self,frame):
         """Optional preflight silhouette only. No control or launch decision."""
@@ -170,7 +189,10 @@ class Course(SquareGeometry):
         if m["m00"]<35 or cv.subtract(g[win],self.bg_green[win]).max()<20:
             return None, peak
         uv=[self.window[1].start+i+m["m10"]/m["m00"],self.window[0].start+j+m["m01"]/m["m00"]]
-        return self.ray(uv), peak
+        q = self.ray(uv)
+        if self.view == "camera":
+            q = self.foot+(q-self.foot)*(self.nominal/self.board_cm)
+        return q, peak
 
     def error_cm(self,p):
         delta = p-self.red[:-1]

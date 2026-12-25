@@ -42,6 +42,7 @@ def size_at_nominal(c, drone_cm, old):
 
 class DepthAxis:
     LAUNCH = -7.            # launch place: 72 cm from the board, the course is flown at 65 cm
+    BIAS, COUNTER = 19., 13.  # largest drift that is estimated, and that the pitch command cancels [cm/s]
 
     def __init__(self, r, cfg):
         self.back_limit = r.depth.depth_max_rc
@@ -102,7 +103,7 @@ class DepthAxis:
         innovation = clip(residual, 1.8 * sqrt(s))
         ky, kb = self.p / s, self.cross / s
         self.y += ky * innovation
-        self.bias = clip(self.bias + kb * innovation, 19.)
+        self.bias = clip(self.bias + kb * innovation, self.BIAS)
         self.var -= kb * self.cross
         self.cross *= 1. - ky
         self.p *= 1. - ky
@@ -205,19 +206,9 @@ class DepthAxis:
         if r.edges:
             target += r.edges.update(r,t,dt)
         log.axis_target = target
-        forward = d.depth_max_rc
         error = self.y - target
-        # Grant the extra rearward authority only on sustained boardward error.
-        rear = r.phase in ("GUIDE", "ALIGN") and valid and nominal_error > 5.
-        self.rear_s = self.rear_s + min(.1, dt) if rear else 0.
-        back = r.tune.back_limit if self.rear_s >= .25 else forward
-        slew = d.depth_slew
-        if r.tune.pitch_back:
-            back, slew = r.tune.pitch_back, r.tune.pitch_slew
-            if r.phase in ("GUIDE", "ALIGN"):
-                forward = r.tune.pitch_forward
-        self.back_limit = back
-        ff = -clip(log.axis_bias, 13.)
+        back, forward, slew = self.limits(r, dt, valid, nominal_error, error)
+        ff = -clip(log.axis_bias, self.COUNTER)
         if r.depth_push:
             ff = -clip(self.bias + self.expected(r), 18.)
         # With nominal Gy the unbounded characteristic polynomial is
@@ -229,3 +220,61 @@ class DepthAxis:
         self.u += clip(demand - self.u, slew * min(.1, dt))
         self.u = max(-back, min(forward, self.u)) if valid and d.depth_enabled else 0.
         d.depth_output = self.u
+
+    def limits(self, r, dt, valid, nominal_error, error):
+        """Largest pitch command away from the board and to the board, and how fast it may change."""
+        d = r.depth
+        forward = d.depth_max_rc
+        # Grant the extra rearward authority only on sustained boardward error.
+        rear = r.phase in ("GUIDE", "ALIGN") and valid and nominal_error > 5.
+        self.rear_s = self.rear_s + min(.1, dt) if rear else 0.
+        back = r.tune.back_limit if self.rear_s >= .25 else forward
+        slew = d.depth_slew
+        if r.tune.pitch_back:
+            back, slew = r.tune.pitch_back, r.tune.pitch_slew
+            if r.phase in ("GUIDE", "ALIGN"):
+                forward = r.tune.pitch_forward
+        self.back_limit = back
+        return back, forward, slew
+
+
+class WideDepthAxis(DepthAxis):
+    """L69: the distance control keeps working when the drone is far from where it should be.
+
+    Until L68 a drone more than 20 percent nearer to the camera than planned was treated as a picture error: the pitch
+    command stayed at 14 of 100 and then became 0. Flight 212733 (open window) was blown 1.5 m to the camera like that.
+    In 38,600 frames of 2026-12-25 the width was wrong 26 times, nearly always for a single frame. So believe it as long
+    as it changes no faster than a drone can fly, and use more pitch the farther the drone is from its place.
+    """
+    BIAS, COUNTER = 34., 28.
+    NEAR = (30., 24.)       # away from the board, to the board: as L68 between B and the platform
+    FULL = 48.
+    JUMP, OPEN = .10, .30   # a width may differ from the expected one by this part, and by so much more every second without one
+
+    def __init__(self, r, cfg):
+        super().__init__(r, cfg)
+        self.seen_at = None
+
+    def gate(self, r, t, width):
+        """The measured width, or None when the drone cannot have moved so fast."""
+        d = r.depth
+        ok = width is not None and isfinite(width) and 12. <= width <= 130. and r.last_valid
+        if ok and self.ready:
+            expected = self.product / (self.depth + self.y)
+            blind = 0. if self.seen_at is None else t - self.seen_at
+            ok = abs(width / expected - 1.) <= self.JUMP + self.OPEN * blind
+        d.width_mode = "normal" if ok else "missing"
+        if not ok:
+            return None
+        self.seen_at = t
+        return width
+
+    def limits(self, r, dt, valid, nominal_error, error):
+        far = ramp((abs(error) - 7.) / 13.)
+        back, forward = self.NEAR
+        if error > 0.:
+            back += far * (self.FULL - back)
+        else:
+            forward += far * (self.FULL - forward)
+        self.back_limit = back
+        return back, forward, r.tune.pitch_slew * (1. + far)
