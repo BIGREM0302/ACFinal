@@ -5,7 +5,8 @@ import numpy as np
 PROFILES = {"official": "R10", "backup": "R8"}
 SQUARE_PROFILES = {"official": "S16", "backup": "S18"}
 LASER_PROFILES = {"official": "L63", "backup": "L65", "new": "L68", "evening": "L67", "previous": "L66",
-                  "next_safe": "L69S", "next_fast": "L69F", "next_ultra": "L69U"}      # L69 in three paces
+                  "next_safe": "L69S", "next_fast": "L69F", "next_ultra": "L69U",      # L69 in three paces
+                  "mine": "MY"}                                                       # profiles/my_laser.yaml
 ROLES = {"circle": PROFILES, "square": SQUARE_PROFILES}
 CONFIGS = {"circle": "config.yaml", "square": "square.yaml"}
 HANDOFF_DELAY_S = 2.9

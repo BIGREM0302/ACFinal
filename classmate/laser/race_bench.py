@@ -273,6 +273,10 @@ if __name__ == "__main__":
     p.add_argument("--set", nargs="*", default=[], metavar="名稱=值")
     a = p.parse_args()
     values = {k: ast.literal_eval(v) for k, v in (q.split("=", 1) for q in a.set)}
+    import race
+    for code in a.codes:
+        if code not in race.PROFILES or isinstance(race.PROFILES[code], str):
+            p.error(race.PROFILES.get(code) or f"沒有 {code}，可以用：{'、'.join(race.PROFILES)}")
     began = time.time()
     table(run(a.codes, a.n, dict(wind=a.wind, view=a.view, pen_early=a.pen_early, set=values)), a.codes)
     print(f"{a.n} 趟／版本，{time.time() - began:.0f} 秒")

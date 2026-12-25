@@ -2,7 +2,9 @@
 import math
 from collections import deque
 from dataclasses import dataclass, replace
+from pathlib import Path
 import numpy as np
+import yaml
 
 from course import Course
 from depth_axis import DepthAxis, WideDepthAxis, size_at_nominal
@@ -105,6 +107,28 @@ PROFILES["L69U"] = replace(PROFILES["L69F"], pace="ULTRA", descent_limit=70, sid
                            red_line=dict(cruise_vx_cm_s=78., climb_cm_s=64., descent_cm_s=30., accel_tangent_cm_s2=130.,
                                          accel_corner_cm_s2=130., finish_speed_cm_s=50., launch_speed_cm_s=80., path_smooth_cm=5.,
                                          rc_limits=dict(max_x=76, max_z_up=96, max_z_down=50)))
+MY_FILE = Path(__file__).resolve().parents[2]/"profiles"/"my_laser.yaml"
+
+
+def own_version(file=MY_FILE):
+    """The team's own version "MY": a version of above with the numbers of profiles/my_laser.yaml. Text = what is wrong there."""
+    try:
+        d = yaml.safe_load(file.read_text(encoding="utf8")) or {}
+        base = PROFILES[d.pop("base", "L69F")]
+        if d.get("red_line") and base.red_line:
+            d["red_line"] = {**base.red_line, **{k:float(v) if not isinstance(v,dict) else v for k,v in d["red_line"].items()}}
+            unknown = set(d["red_line"])-set(PROFILES["L69F"].red_line)
+            if unknown:
+                raise ValueError(f"red_line: {sorted(unknown)}")
+        else:
+            d.pop("red_line", None)
+        kinds = {k:type(getattr(base, k)) for k in d}
+        return replace(base, pace="OWN", **{k:v if k=="red_line" else kinds[k](v) for k,v in d.items()})
+    except (OSError, yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError) as e:
+        return f"profiles/{file.name}: {type(e).__name__} {e}"
+
+
+PROFILES["MY"] = own_version()
 PLACEMENT_SHIFT_CM=-2.
 
 

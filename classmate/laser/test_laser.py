@@ -105,6 +105,11 @@ class TestGuidance(unittest.TestCase):
     def test_next_ultra_sim(self):
         video_loop("L69U")
 
+    def test_own_version_sim(self):
+        """profiles/my_laser.yaml: what the team changed there has to fly the whole course too."""
+        self.assertNotIsInstance(PROFILES["MY"],str,PROFILES["MY"])
+        video_loop("MY")
+
     def test_next_camera_view_sim(self):
         video_loop("L69F",True)
 
@@ -160,7 +165,7 @@ def video_loop(code,camera_view=False):
             assert stream.isOpened() and stream.read()[0]
             assert stream.get(cv.CAP_PROP_FRAME_COUNT)==len(lines)-1
             stream.release()
-        if code.startswith("L69"):
+        if PROFILES[code].calm_land:
             # This simulation slides 5 cm to the board after LAND, the real flights of L68 did not: L69 aims at the middle
             assert max(abs(summary["dx_cm"]),abs(summary["depth_error_cm"]))<9.
         else:

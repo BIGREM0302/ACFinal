@@ -6,7 +6,7 @@ recommended:                       # 按 R 套用
   circle: {speed: fast, view: board}
   square: {speed: ultra, view: board}
   other: {speed: safe, view: board}
-  laser: {laser: new, pace: fast, view: board}
+  laser: {laser: evening, pace: fast, view: board}
 
 laps:                              # 成績（滿分 100），評分修正「開」、助教用投影算
   circle:
@@ -34,4 +34,5 @@ laser:                             # 計分秒數，越小越好。done = 飛到
   next_safe: {sim: 13.2}
   next_fast: {sim: 11.8}
   next_ultra: {sim: 10.7}
+  mine: {}
 laser_sim_reference: 14.4          # L68 在同一個模擬裡的秒數

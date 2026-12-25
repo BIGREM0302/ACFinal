@@ -298,7 +298,7 @@ def main() -> None:
     parser.add_argument("--max-seconds", type=float, default=0.0, help="Auto-stop after N seconds (0=no limit)")
     parser.add_argument(
         "--speed-preset",
-        choices=["ultra", "fast", "safe", "conservative"],
+        choices=list(profiles.SPEEDS),
         default=None,
         help="Cruise speeds from profiles/speeds.yaml",
     )

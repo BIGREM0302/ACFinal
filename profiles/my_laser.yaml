@@ -1,0 +1,23 @@
+# 第三關的「自訂」：從 base 那一版開始，只改下面列出的數字。選單按 C 選「自訂」就會用。
+# 飛過的版本（L63～L68）和 L69 都不受影響。改完先跑模擬，沒問題再實飛：
+#   .venv\Scripts\python classmate\laser\race_bench.py MY L69F -n 100 --pen-early
+# 每趟實際用的數字都會存進那一趟的 config.yaml（profile 那一段）。
+base: L69F                    # L69S 安全、L69F 快速、L69U 極速，也可以從 L67、L68 開始
+
+# 紅色路段：第一個轉角到 B。速度 cm/s、加減速 cm/s^2（base 是 L69 才有用）
+red_line:
+  cruise_vx_cm_s: 62.0        # 橫條
+  climb_cm_s: 56.0            # 往上
+  accel_tangent_cm_s2: 90.0   # 直線上加減速
+  accel_corner_cm_s2: 90.0    # 過彎，越小越不會衝出紅色
+  finish_speed_cm_s: 46.0     # 進 B 時
+
+# 綠光路段：B 到 C（搖桿上限 0～100）
+side_limit: 64                # 往左
+descent_limit: 62             # 往下
+speed_C: [58.0, 44.0]         # C 上方的下降速度 cm/s：離板距離穩定時、還不穩定時
+
+# 降落：過 C 之後才算，慢一點不扣分（20 秒內停好就有 -3 秒）
+dwell_s: 0.8                  # 平台連續在正下方幾秒才降落
+rest_cm: [3.0, 5.0]           # 預測落點離平台中心多少公分內才降落：一開始、等一陣子後
+align_max_s: 11.0             # 最多對準幾秒

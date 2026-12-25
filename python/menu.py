@@ -24,10 +24,11 @@ TASKS = {"1": "circle", "2": "square", "3": "laser", "4": "other"}
 TASK_TEXT = {"circle": "圓形", "square": "方形", "laser": "第三關（綠光筆）", "other": "其他形狀"}
 STEPS = {"1": "校正", "2": "檢查飛機", "4": "實飛"}
 # Third course: all versions but L69 fly exactly as on 2026-12-25, their speed is part of the version
-VERSIONS = {"new": "L68", "next": "L69 待試飛", "evening": "L67", "previous": "L66", "backup": "L65", "official": "L63"}
-VERSION_TEXT = {"new": "12/25 最後一版：距離正確，經過 C 時最準。先用它重現成績",
+VERSIONS = {"mine": "自訂", "next": "L69 待試飛", "new": "L68", "evening": "L67", "previous": "L66", "backup": "L65", "official": "L63"}
+VERSION_TEXT = {"mine": "自己調的版本：改 profiles/my_laser.yaml，其他版本不受影響",
                 "next": "依評分規則優化的新版，只在模擬飛過。快速、極速會直接飛過 B 不停",
-                "evening": "12/25 20:38 的版本：二號機 6 趟有 5 趟停上平台",
+                "new": "12/25 最後一版：經過 C 時最準，但 9 趟有 7 趟在開窗時飛，成績起伏大",
+                "evening": "★ 12/25 成績最好：11 趟全部飛到 C，9 趟停上平台。先用它重現",
                 "previous": "12/25 傍晚的版本：一號機 10 趟都停上平台，但經過 C 時偏右，可能不算進 C",
                 "backup": "同學的備用版", "official": "同學的正式版"}
 PACES = {"safe": "安全", "fast": "快速", "ultra": "極速"}     # only L69
@@ -41,7 +42,7 @@ _CHECK: Dict[str, Any] = {"wifi": "", "bat": None}
 
 
 def load_choice() -> Dict[str, Any]:
-    c = {"view": "board", "speed": "fast", "drone": "auto", "task": "circle", "laser": "new", "pace": "fast", "speed_of": {}, **profiles.read(profiles.CHOICE_FILE)}
+    c = {"view": "board", "speed": "fast", "drone": "auto", "task": "circle", "laser": "evening", "pace": "fast", "speed_of": {}, **profiles.read(profiles.CHOICE_FILE)}
     for key, names in (("view", VIEW_SHORT), ("speed", profiles.SPEEDS), ("laser", VERSIONS), ("pace", PACES)):
         if c[key] not in names:
             c[key] = next(iter(names))
@@ -56,6 +57,8 @@ def save_choice(c: Dict[str, Any]) -> None:
 def label(kind: str, name: str) -> str:
     if kind == "drone":
         return str(profiles.read(profiles.FOLDER / f"{name}.yaml").get("label", name))
+    if kind == "speeds":
+        return str(profiles.speed_preset(name).get("label", name))
     return str(profiles.read(profiles.FOLDER / f"{kind}.yaml").get(name, {}).get("label", name))
 
 
@@ -120,7 +123,9 @@ def expected_text(choice: Dict[str, Any], drone: str) -> str:
     if choice["task"] == "laser":
         e = d["laser"][laser_role(choice)]
         q = e.get(drone)
-        if "sim" in e:
+        if not e:
+            text = "先跑模擬：.venv\\Scripts\\python classmate\\laser\\race_bench.py MY L69F -n 100"
+        elif "sim" in e:
             text = f"模擬約 {e['sim']:.0f} 秒（L68 在同一個模擬是 {d['laser_sim_reference']:.0f} 秒），還沒實飛"
         elif q:
             text = f"{name} 12/25 實飛 {q['score'][0]:.1f}～{q['score'][1]:.1f} 秒（{q['n']} 趟：{q['done']} 趟到 C、{q['pad']} 趟停在平台）"
@@ -128,7 +133,7 @@ def expected_text(choice: Dict[str, Any], drone: str) -> str:
             text = "　".join(f"{label('drone', k)} {v['score'][0]:.1f}～{v['score'][1]:.1f} 秒" for k, v in e.items())
         if view_now(choice) == "camera":
             text = "評分修正「關」在這一關還沒實飛，先用模擬看過路線"
-        setting = VERSIONS[choice["laser"]][:3] + ({"safe": "S", "fast": "F", "ultra": "U"}[choice["pace"]] if choice["laser"] == "next" else "")
+        setting = {"mine": "MY"}.get(choice["laser"], VERSIONS[choice["laser"]][:3]) + ({"safe": "S", "fast": "F", "ultra": "U"}[choice["pace"]] if choice["laser"] == "next" else "")
     else:
         e = d["laps"].get(choice["task"], {}).get(choice["speed"], {})
         q, (a, b) = e.get(drone), d["views"][choice["view"]]
@@ -140,6 +145,8 @@ def expected_text(choice: Dict[str, Any], drone: str) -> str:
             text = f"{name} 12/25 實飛 {q[2]} 趟 " + (f"{q[0]:.1f}～{q[1]:.1f}" if q[0] < q[1] else f"{q[0]:.1f}") + f"；助教若看攝影機畫面算約 {b}"
         elif e:
             text = f"約 {e['sim']}（模擬）" if "sim" in e else "　".join(f"{label('drone', k)} {v[0]:.1f}～{v[1]:.1f}" for k, v in e.items())
+        elif choice["speed"] == "mine":
+            text = "先跑模擬：.venv\\Scripts\\python python\\merge_benchmark.py --speeds mine,fast --views board --n 20"
         else:
             text = "這個形狀還沒飛過"
         setting = label("speeds", choice["speed"])
@@ -207,7 +214,7 @@ def run_laser(choice: Dict[str, Any], mode: str, drone: str) -> None:
 
 
 def laser_help(choice: Dict[str, Any]) -> str:
-    early = choice["laser"] == "next" and choice["pace"] != "safe"
+    early = choice["laser"] == "next" and choice["pace"] != "safe" or choice["laser"] == "mine"
     return f"""  畫面出現後，點一下影像視窗：
     按 B 學背景 → 看到 H LOCK 和 PAD OK → 人離開畫面 → 按「一次」空白鍵。
   綠光筆看畫面提示：
@@ -373,7 +380,8 @@ def settings(choice: Dict[str, Any]) -> List[Tuple[str, str]]:
         two = {k: VIEW_SHORT[k] for k in ("board", "camera")}
         return [("C  控制器", options(VERSIONS, choice["laser"])),
                 ("", VERSION_TEXT[choice["laser"]]),
-                ("S  速度", options(PACES, choice["pace"]) if choice["laser"] == "next" else "固定，和 12/25 實飛一樣（L69 才能換）"),
+                ("S  速度", options(PACES, choice["pace"]) if choice["laser"] == "next" else
+                 "由 profiles/my_laser.yaml 決定" if choice["laser"] == "mine" else "固定，和 12/25 實飛一樣（L69 才能換）"),
                 ("V  評分修正", options(two, view_now(choice)))]
     return [("S  速度", options({k: label("speeds", k) for k in profiles.SPEEDS}, choice["speed"])),
             ("V  評分修正", options(VIEW_SHORT, choice["view"]))]
@@ -470,7 +478,7 @@ def main() -> None:
                 choice["pace"] = names[(names.index(choice["pace"]) + 1) % len(names)]
                 news = f"已改成：速度「{PACES[choice['pace']]}」"
             else:
-                news = f"{VERSIONS[choice['laser']]} 的速度是固定的。要換速度，先按 C 選 L69"
+                news = f"「{VERSIONS[choice['laser']]}」的速度是固定的。要換速度，先按 C 選 L69"
             fresh = False
         elif k == "s":
             choice["speed"] = profiles.SPEEDS[(profiles.SPEEDS.index(choice["speed"]) + 1) % len(profiles.SPEEDS)]

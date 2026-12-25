@@ -16,7 +16,8 @@ from config_loader import FINAL_DIR
 FOLDER = FINAL_DIR / "profiles"
 POSE_FILE = FOLDER / "camera_pose.yaml"     # written by the one-key calibration (circle or square)
 CHOICE_FILE = FOLDER / "last_choice.yaml"   # what the menu used last
-SPEEDS = ("conservative", "safe", "fast", "ultra")
+MY_LAP = FOLDER / "my_lap.yaml"             # speed "mine": the team's own numbers
+SPEEDS = ("conservative", "safe", "fast", "ultra", "mine")
 VIEWS = ("board", "middle", "camera")
 
 
@@ -86,10 +87,22 @@ def apply_view(cfg: Dict[str, Any], view: str) -> str:
     return label
 
 
+def speed_preset(speed: str) -> Dict[str, Any]:
+    return dict(read(MY_LAP) if speed == "mine" else read(FOLDER / "speeds.yaml")[speed])
+
+
 def apply_speed(cfg: Dict[str, Any], speed: str) -> str:
-    d = dict(read(FOLDER / "speeds.yaml")[speed])
+    d = speed_preset(speed)
     label = str(d.pop("label", speed))
-    cfg["controller"]["predictive"].update(copy.deepcopy(d), theme2_fast=None)
+    p = cfg["controller"]["predictive"]
+    unknown = set(d) - set(p)
+    if unknown:
+        raise ValueError(f"profiles/{MY_LAP.name}: 沒有這個設定 {', '.join(sorted(unknown))}")
+    # The threshold of the fall guard is descent_cm_s + margin: the team's own numbers must not raise it above "ultra"
+    if speed == "mine" and (float(d.get("descent_cm_s", 0.0)) > 44.0 or any("guard" in k or "emergency" in k for k in d)):
+        raise ValueError(f"profiles/{MY_LAP.name}: 防墜保護不能調低（descent_cm_s 最多 44）")
+    merge(p, d)
+    p["theme2_fast"] = None
     cfg["project"]["speed"] = speed
     return label
 

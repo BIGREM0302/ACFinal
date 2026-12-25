@@ -1,0 +1,21 @@
+# 圓形、方形的「自訂」：選單按 S 選「自訂」就會用這些數字。飛過的四檔不受影響。
+# 改完先跑模擬，沒問題再實飛：
+#   .venv\Scripts\python python\merge_benchmark.py --speeds mine,fast --figures circle --views board --n 20
+# 每趟實際用的數字都會存進那一趟的 config.yaml。
+label: "自訂"
+
+# 速度 (cm/s)、加減速 (cm/s^2)。現在的數字和「快速」相同
+cruise_vx_cm_s: 46.0          # 水平
+climb_cm_s: 46.0              # 往上
+descent_cm_s: 38.0            # 往下。防墜門檻 = 這個數字 + 8，不要超過 44
+accel_tangent_cm_s2: 48.0     # 直線上加減速
+accel_corner_cm_s2: 52.0      # 過彎，越小轉角越慢、越準
+finish_speed_cm_s: 22.0       # 飛完一圈時的速度
+rc_limits: {max_x: 58, max_z_up: 82, max_z_down: 62}      # 搖桿上限 (0～100)
+
+# 要調 PID 就把下面的 # 拿掉（數字是目前的值，作用在補償延遲後的誤差上）
+# x: {kp: 1.91, ki: 0.11, kd: 1.47}      # 水平
+# z: {kp: 3.14, ki: 0.30, kd: 1.02}      # 垂直
+# feedforward: 1.0                       # 前饋，0 = 關
+# path_smooth_cm: 3.3                    # 轉角切多圓，越大越圓
+# overshoot_cm: 10.0                     # 飛滿一圈後再多飛幾公分

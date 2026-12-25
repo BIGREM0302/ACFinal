@@ -382,6 +382,8 @@ def race_loop(cfg,cal,course,bg,live,code,driver,cam,rec,out):
 def run(mode,profile,session,view="board"):
     live=mode=="LIVE"
     code=LASER_PROFILES[profile]
+    if isinstance(PROFILES[code],str):
+        raise ValueError(PROFILES[code])
     cfg=setup(live)
     if not CAL.exists():
         raise ValueError("First run 1 for ALIGN in the Laser menu.")
