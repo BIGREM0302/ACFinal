@@ -13,18 +13,27 @@ from typing import Any, Dict, List, Tuple
 import yaml
 
 import profiles
+import score
 from config_loader import FINAL_DIR
 
 PY = sys.executable
 CLASSMATE = FINAL_DIR / "classmate"
 FIGURES = {"c": "circle", "s": "square", "t": "triangle", "r": "rectangle", "p": "pentagon", "h": "hexagon", "8": "octagon", "e": "ellipse", "x": "star", "l": "lshape", "d": "diamond"}
-VIEW_TEXT = {"board": "開（投影到板子，飛機看起來在白線外側）", "camera": "關（直接看攝影機畫面，飛機壓在白線上）"}
+VIEW_TEXT = {"board": "開（投影到板子，飛機看起來在白線外側）", "middle": "折衷（修正一半，不知道助教怎麼算時用）", "camera": "關（直接看攝影機畫面，飛機壓在白線上）"}
 TASKS = {"1": "circle", "2": "square", "3": "laser", "4": "other"}
 TASK_TEXT = {"circle": "圓形", "square": "方形", "laser": "第三關（綠光筆）", "other": "其他形狀"}
 STEPS = {"1": "校正", "2": "檢查飛機", "4": "實飛"}
-VERSIONS = {"new": "L68 新版（距離修正）", "previous": "L66 上一版", "official": "L63 同學正式版", "backup": "L65 同學備用版"}
-VIEW_SHORT = {"board": "開（投影到板子）", "camera": "關（看攝影機畫面）"}
-LAUNCH_CM = {("circle", "board"): 58, ("circle", "camera"): 46, ("square", "board"): 75, ("square", "camera"): 64}
+# Third course: all versions but L69 fly exactly as on 2026-12-25, their speed is part of the version
+VERSIONS = {"new": "L68", "next": "L69 待試飛", "evening": "L67", "previous": "L66", "backup": "L65", "official": "L63"}
+VERSION_TEXT = {"new": "12/25 最後一版：距離正確，經過 C 時最準。先用它重現成績",
+                "next": "依評分規則優化的新版，只在模擬飛過。快速、極速會直接飛過 B 不停",
+                "evening": "12/25 20:38 的版本：二號機 6 趟有 5 趟停上平台",
+                "previous": "12/25 傍晚的版本：一號機 10 趟都停上平台，但經過 C 時偏右，可能不算進 C",
+                "backup": "同學的備用版", "official": "同學的正式版"}
+PACES = {"safe": "安全", "fast": "快速", "ultra": "極速"}     # only L69
+VIEW_SHORT = {"board": "開（投影到板子）", "middle": "折衷（待試飛）", "camera": "關（看攝影機畫面）"}
+LAUNCH_CM = {("circle", "board"): 58, ("circle", "middle"): 52, ("circle", "camera"): 46,
+             ("square", "board"): 75, ("square", "middle"): 69, ("square", "camera"): 64}
 MIN_BATTERY = 40
 WIFI_FRESH_S = 60.0  # S and V must answer at once, asking Windows for the Wi-Fi takes a while
 _NET: Dict[str, Any] = {"t": -1e9, "names": []}
@@ -32,7 +41,11 @@ _CHECK: Dict[str, Any] = {"wifi": "", "bat": None}
 
 
 def load_choice() -> Dict[str, Any]:
-    return {"view": "board", "speed": "safe", "drone": "auto", "task": "circle", "laser": "new", **profiles.read(profiles.CHOICE_FILE)}
+    c = {"view": "board", "speed": "fast", "drone": "auto", "task": "circle", "laser": "new", "pace": "fast", "speed_of": {}, **profiles.read(profiles.CHOICE_FILE)}
+    for key, names in (("view", VIEW_SHORT), ("speed", profiles.SPEEDS), ("laser", VERSIONS), ("pace", PACES)):
+        if c[key] not in names:
+            c[key] = next(iter(names))
+    return c
 
 
 def save_choice(c: Dict[str, Any]) -> None:
@@ -86,12 +99,67 @@ def drone_now(choice: Dict[str, Any], fresh: bool = True) -> Dict[str, str]:
 
 def launch_text(choice: Dict[str, Any]) -> str:
     if choice["task"] == "laser":
-        return "A 中線往左 2 cm、離板 72 cm、機頭朝板"
+        return f"A 中線往左 {13 if view_now(choice) == 'camera' else 2} cm、離板 72 cm、機頭朝板"
     cm = LAUNCH_CM.get((choice["task"], choice["view"]))
     return (f"中線往右 {cm} cm" if cm else "左右位置看畫面上的紫色圈") + "、離板 65 cm、機頭朝板"
 
 
-# ---------------------------------------------------------------- the third course (classmate's program + versions L66 and L68)
+# ---------------------------------------------------------------- expected and flown scores
+def laser_role(choice: Dict[str, Any]) -> str:
+    return f"next_{choice['pace']}" if choice["laser"] == "next" else choice["laser"]
+
+
+def view_now(choice: Dict[str, Any]) -> str:
+    """The half-way view exists only for the figures: it would put the drone at the edge of the red track."""
+    return "board" if choice["task"] == "laser" and choice["view"] == "middle" else choice["view"]
+
+
+def expected_text(choice: Dict[str, Any], drone: str) -> str:
+    d = profiles.read(profiles.FOLDER / "expected.yaml")
+    name = label("drone", drone) if drone else ""
+    if choice["task"] == "laser":
+        e = d["laser"][laser_role(choice)]
+        q = e.get(drone)
+        if "sim" in e:
+            text = f"模擬約 {e['sim']:.0f} 秒（L68 在同一個模擬是 {d['laser_sim_reference']:.0f} 秒），還沒實飛"
+        elif q:
+            text = f"{name} 12/25 實飛 {q['score'][0]:.1f}～{q['score'][1]:.1f} 秒（{q['n']} 趟：{q['done']} 趟到 C、{q['pad']} 趟停在平台）"
+        else:
+            text = "　".join(f"{label('drone', k)} {v['score'][0]:.1f}～{v['score'][1]:.1f} 秒" for k, v in e.items())
+        if view_now(choice) == "camera":
+            text = "評分修正「關」在這一關還沒實飛，先用模擬看過路線"
+        setting = VERSIONS[choice["laser"]][:3] + ({"safe": "S", "fast": "F", "ultra": "U"}[choice["pace"]] if choice["laser"] == "next" else "")
+    else:
+        e = d["laps"].get(choice["task"], {}).get(choice["speed"], {})
+        q, (a, b) = e.get(drone), d["views"][choice["view"]]
+        if choice["view"] == "middle":
+            text = f"模擬：助教用投影算約 {a}、看攝影機畫面算約 {b}"
+        elif choice["view"] == "camera":
+            text = f"助教看攝影機畫面算約 {b}、用投影算約 {a}"
+        elif q:
+            text = f"{name} 12/25 實飛 {q[2]} 趟 " + (f"{q[0]:.1f}～{q[1]:.1f}" if q[0] < q[1] else f"{q[0]:.1f}") + f"；助教若看攝影機畫面算約 {b}"
+        elif e:
+            text = f"約 {e['sim']}（模擬）" if "sim" in e else "　".join(f"{label('drone', k)} {v[0]:.1f}～{v[1]:.1f}" for k, v in e.items())
+        else:
+            text = "這個形狀還沒飛過"
+        setting = label("speeds", choice["speed"])
+    own = score.history(TASK_TEXT[choice["task"]][:3] if choice["task"] == "laser" else TASK_TEXT[choice["task"]], drone, setting, view_now(choice))
+    if own:
+        text += f"\n  {'　' * 8}這台電腦的紀錄 {len(own)} 趟：{min(own):.1f}～{max(own):.1f}"
+    return text
+
+
+def last_result(since: datetime) -> str:
+    """Estimated score of the flight that has just ended, also kept in logs/scores.csv."""
+    new = [q for q in score.flights()[-3:] if q.name[:15] >= f"{since:%Y%m%d_%H%M%S}"]
+    r = score.flight(new[-1]) if new else None
+    if r is None:
+        return ""
+    score.remember(r)
+    return score.text(r)
+
+
+# ---------------------------------------------------------------- the third course (classmate's program + our versions)
 def classmate_python() -> str:
     for py in (CLASSMATE / ".venv", FINAL_DIR / ".venv", FINAL_DIR.parent / "Final" / ".venv"):
         exe = py / "Scripts" / "python.exe"
@@ -135,13 +203,16 @@ def calibrate_laser() -> bool:
 
 def run_laser(choice: Dict[str, Any], mode: str, drone: str) -> None:
     session = f"{datetime.now():%Y%m%d_%H%M%S}_{drone}"  # stored in config.yaml and summary.json of the flight
-    run_classmate("laser/flight.py", mode, choice["laser"], session)
+    run_classmate("laser/flight.py", mode, laser_role(choice), session, "--view", view_now(choice))
 
 
-LASER_HELP = """  畫面出現後，點一下影像視窗：
+def laser_help(choice: Dict[str, Any]) -> str:
+    early = choice["laser"] == "next" and choice["pace"] != "safe"
+    return f"""  畫面出現後，點一下影像視窗：
     按 B 學背景 → 看到 H LOCK 和 PAD OK → 人離開畫面 → 按「一次」空白鍵。
   綠光筆看畫面提示：
-    LIGHT B          照住 B 中心不動
+    ARC 開始         先把光點放在 B 中心
+    LIGHT B          照住 B 中心{'；飛機飛到圓弧最後一段，光點就開始往左帶' if early else '不動'}
     GO / Trace to C  從黑塊上方往左，沿左邊白色走廊往下，接到 C
     RETURN ...       回到最後的黃圈再繼續
     LASER OFF        關掉綠光"""
@@ -162,16 +233,18 @@ def flight_args(choice: Dict[str, Any], *extra: str) -> List[str]:
     return [*args, *extra]
 
 
-def fly(choice: Dict[str, Any], *extra: str) -> None:
+def fly(choice: Dict[str, Any], *extra: str) -> str:
+    """Returns the estimated score of the flight as text."""
     d = drone_now(choice)
     if not d["drone"]:
         print(f"\n  {d['text']}。請先連上飛機的 Wi-Fi 再試一次。")
-        return
+        return ""
     print(f"\n  {TASK_TEXT[choice['task']]}｜{d['text']}")
     if choice["task"] == "laser":
-        print(f"""  版本：{VERSIONS[choice['laser']]}
-  把飛機放到起飛點：{launch_text(choice)}。綠光先關掉。
-{LASER_HELP}
+        pace = f"（{PACES[choice['pace']]}）" if choice["laser"] == "next" else ""
+        print(f"""  控制器：{VERSIONS[choice['laser']]}{pace}｜評分修正：{VIEW_SHORT[view_now(choice)]}
+  把飛機放到起飛點：{launch_text(choice)}（畫面上的黃色十字）。綠光先關掉。
+{laser_help(choice)}
   只有危險時才按：L = 降落、E = 立刻斷電。螺旋槳停了按 G 回選單。""")
     else:
         print(f"""  速度：{label('speeds', choice['speed'])}｜評分修正：{VIEW_TEXT[choice['view']]}
@@ -180,16 +253,21 @@ def fly(choice: Dict[str, Any], *extra: str) -> None:
   3. 人退開，點一下影像視窗，按「一次」空白鍵。之後不要碰鍵盤，會自動降落。
      只有危險時才按：L = 降落、E = 立刻斷電。""")
     if ask("\n  準備好按 Enter（輸入 q 取消）：") == "q":
-        return
+        return ""
+    begin = datetime.now()
     if choice["task"] == "laser":
         run_laser(choice, "LIVE", d["drone"])
     else:
         run("python/main.py", *flight_args(choice, "--live", "--video", "camera", "--auto-calibrate", *extra))
+    result = last_result(begin)
+    if result:
+        print(f"\n  ★ 這趟估計：{result}")
+    return result
 
 
 def simulate(choice: Dict[str, Any]) -> None:
     if choice["task"] == "laser":
-        print(f"\n  真飛機不會動，請先把它移開。需要真的綠光筆。\n{LASER_HELP}")
+        print(f"\n  真飛機不會動，請先把它移開。需要真的綠光筆。\n{laser_help(choice)}")
         run_laser(choice, "SIM", "sim")
         return
     print("\n  圖形： Enter = 用現場攝影機的畫面（最能確認抓線對不對）")
@@ -277,7 +355,10 @@ def choose_task(choice: Dict[str, Any]) -> bool:
         if k == "q":
             return False
         if k == "" or k in TASKS:
+            choice["speed_of"][choice["task"]] = choice["speed"]      # every figure keeps its own speed
             choice["task"] = TASKS.get(k, choice["task"])
+            best = profiles.read(profiles.FOLDER / "expected.yaml")["recommended"][choice["task"]]
+            choice["speed"] = choice["speed_of"].get(choice["task"]) or best.get("speed", choice["speed"])
             save_choice(choice)
             return True
 
@@ -289,7 +370,11 @@ def options(names: Dict[str, str], now: str) -> str:
 
 def settings(choice: Dict[str, Any]) -> List[Tuple[str, str]]:
     if choice["task"] == "laser":
-        return [("S  版本", options(VERSIONS, choice["laser"]))]
+        two = {k: VIEW_SHORT[k] for k in ("board", "camera")}
+        return [("C  控制器", options(VERSIONS, choice["laser"])),
+                ("", VERSION_TEXT[choice["laser"]]),
+                ("S  速度", options(PACES, choice["pace"]) if choice["laser"] == "next" else "固定，和 12/25 實飛一樣（L69 才能換）"),
+                ("V  評分修正", options(two, view_now(choice)))]
     return [("S  速度", options({k: label("speeds", k) for k in profiles.SPEEDS}, choice["speed"])),
             ("V  評分修正", options(VIEW_SHORT, choice["view"]))]
 
@@ -298,13 +383,13 @@ def show(choice: Dict[str, Any], drone: Dict[str, str], done: Dict[str, bool], s
     mark = {k: "✓" if done.get(k) else " " for k in STEPS}
     point = {k: "→" if k == step else "  " for k in STEPS}
     bat = f"｜檢查時電量 {_CHECK['bat']} %" if _CHECK["bat"] is not None and _CHECK["wifi"] == drone["wifi"] and drone["wifi"] else ""
-    bar = "\n".join(f"  {name}{'　' * (6 - sum(ord(c) > 255 for c in name))}{text}" for name, text in settings(choice))
+    lines = [*settings(choice), ("預期得分", expected_text(choice, drone["drone"])), ("起飛點", launch_text(choice))]
+    bar = "\n".join(f"  {name if name[1:2] == ' ' else '   ' + name}{'　' * (6 - sum(ord(c) > 255 for c in name))}{text}" for name, text in lines)
     os.system("cls")
     print(f"""========================================================================
   【{TASK_TEXT[choice['task']]}】 {drone['text']}{bat}
 ------------------------------------------------------------------------
 {bar}
-  起飛點　　　　 {launch_text(choice)}
 ========================================================================
   {point['1']} 1  校正 {mark['1']}
   {point['2']} 2  檢查飛機 {mark['2']}
@@ -314,7 +399,7 @@ def show(choice: Dict[str, Any], drone: Dict[str, str], done: Dict[str, bool], s
 
   Enter = 下一步：{STEPS[step]}
 ------------------------------------------------------------------------
-  0 換關卡　　9 報告與更多功能　　Q 離開
+  R 套用推薦設定　　0 換關卡　　9 報告與更多功能　　Q 離開
 ------------------------------------------------------------------------""")
     if news:
         print(f"  ★ {news}")
@@ -337,7 +422,7 @@ def show_more() -> str:
   其他程式
     T  同學的原版選單（圓形、方形、第三關）
     O  舊版選單（手動校正、選相機、MATLAB）
-    R  重新整理
+    P  最近 15 趟實飛的估計成績
 
   Enter = 返回
 ------------------------------------------------------------------------""")
@@ -345,9 +430,10 @@ def show_more() -> str:
 
 
 def main() -> None:
+    first = not profiles.CHOICE_FILE.exists()
     choice = load_choice()
-    if choice["laser"] not in VERSIONS:
-        choice["laser"] = "new"
+    if first:                                 # new computer: start every course with the recommended setting
+        choice["speed"] = ""
     if not choose_task(choice):
         return
     calibrated = False
@@ -369,18 +455,30 @@ def main() -> None:
             if not choose_task(choice):
                 return
             calibrated = calibrated and choice["task"] == old  # another board: the camera moves
-        elif k == "s" and choice["task"] == "laser":
+        elif k == "r":
+            choice.update(profiles.read(profiles.FOLDER / "expected.yaml")["recommended"][choice["task"]])
+            news, fresh = "已套用推薦設定（12/25 實飛成績最好的）", False
+        elif k == "c" and choice["task"] == "laser":
             names = list(VERSIONS)
             choice["laser"] = names[(names.index(choice["laser"]) + 1) % len(names)]
-            news, fresh = f"已改成：版本 {VERSIONS[choice['laser']]}", False
+            news, fresh = f"已改成：控制器 {VERSIONS[choice['laser']]}", False
+        elif k == "c":
+            news, fresh = "圓形、方形只有一個控制器，用 S 換速度就好", False
+        elif k == "s" and choice["task"] == "laser":
+            if choice["laser"] == "next":
+                names = list(PACES)
+                choice["pace"] = names[(names.index(choice["pace"]) + 1) % len(names)]
+                news = f"已改成：速度「{PACES[choice['pace']]}」"
+            else:
+                news = f"{VERSIONS[choice['laser']]} 的速度是固定的。要換速度，先按 C 選 L69"
+            fresh = False
         elif k == "s":
             choice["speed"] = profiles.SPEEDS[(profiles.SPEEDS.index(choice["speed"]) + 1) % len(profiles.SPEEDS)]
             news, fresh = f"已改成：速度「{label('speeds', choice['speed'])}」", False
-        elif k == "v" and choice["task"] != "laser":
-            choice["view"] = "camera" if choice["view"] == "board" else "board"
-            news, fresh = f"已改成：評分修正 {VIEW_SHORT[choice['view']]}", False
-            if choice["task"] in ("circle", "square"):
-                news += f"。起飛點也變了：中線往右 {LAUNCH_CM[(choice['task'], choice['view'])]} cm"
+        elif k == "v":
+            names = ["board", "camera"] if choice["task"] == "laser" else list(VIEW_SHORT)
+            choice["view"] = names[(names.index(view_now(choice)) + 1) % len(names)]
+            news, fresh = f"已改成：評分修正 {VIEW_SHORT[choice['view']]}。起飛點也變了：{launch_text(choice)}", False
         elif k == "d":
             q = ask("\n  1 = 一號機、2 = 二號機、Enter = 依 Wi-Fi 自動判斷：")
             choice["drone"] = {"1": "drone1", "2": "drone2"}.get(q, "auto")
@@ -395,7 +493,8 @@ def main() -> None:
         elif k == "3":
             simulate(choice)
         elif k == "4":
-            fly(choice)
+            result = fly(choice)
+            news = f"上一趟估計：{result}" if result else ""
         elif k == "5":
             if on_figure(choice):
                 fly({**choice, "speed": "safe"}, "--step-test")
@@ -406,12 +505,14 @@ def main() -> None:
             run("python/flight_report.py", "--all")
         elif k == "m":
             run("python/fit_tello_model.py", "--profiles")
+        elif k == "p":
+            run("python/score.py", "-n", "15")
         elif k == "t":
             run_classmate("python/field_session.py")
         elif k == "o":
             subprocess.run(["cmd", "/c", "archive\\old_menu.bat"], cwd=str(FINAL_DIR))
         save_choice(choice)
-        if k in tuple("1234567mtw"):
+        if k in tuple("1234567mptw"):
             ask("\n  按 Enter 回選單…")
 
 

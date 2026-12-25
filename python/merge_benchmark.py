@@ -133,6 +133,10 @@ def fly(opt: Dict[str, Any]) -> Dict[str, float]:
     a = r["rows"]
     done = not r["crashed"] and a[-1, 0] < opt.get("t_max", 60.0) - 1.0
     col = (2, 3) if opt["view"] == "board" else (4, 5)
+    if opt["view"] == "middle":          # the controller aims half-way between the two views
+        a = a.copy()
+        a[:, 2:4] = 0.5 * (a[:, 2:4] + a[:, 4:6])
+        col = (2, 3)
     e = polyline_distance(a[:, list(col)], r["line"])
     trk = a[:, 1] == int(MissionPhase.TRACKING)
     # Part of the line that the drone never passed closer than 4 cm

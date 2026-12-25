@@ -80,7 +80,7 @@ class Flight:
         self.col = {k: np.array([float(r[k]) if r[k] not in ("", None) else math.nan for r in rows]) for k in rows[0] if k != "phase"}
         self.t = self.col["time_s"]
         self.line = np.array(self.info["line_cm"], float)
-        self.view = self.info.get("view", "board")
+        self.view = "camera" if self.info.get("view", "board") == "camera" else "board"   # "middle": shown as "board"
         self.p = {v: np.column_stack([self.col[f"x_{v}_cm"], self.col[f"y_{v}_cm"]]) for v in ("board", "camera")}
         self.e = {v: deviation(self.p[v], self.line) for v in self.p}
         self.track = self.phase == "TRACKING"
@@ -605,7 +605,7 @@ def summary(logs: Path = LOGS, live_only: bool = True) -> List[Dict[str, Any]]:
         i, s = (json.loads(q.read_text(encoding="utf-8")) for q in (run / "info.json", run / "report" / "specs.json"))
         if live_only and i.get("dry_run"):
             continue
-        r: Dict[str, Any] = {"flight": run.name, "program": i.get("old_version") or "merged", "drone": i.get("drone"), "wifi": i.get("wifi"), "figure": i.get("figure"), "view": i.get("view"), "speed": i.get("speed"),
+        r: Dict[str, Any] = {"flight": run.name, "program": i.get("old_version") or "merged", "drone": i.get("drone"), "wifi": i.get("wifi"), "figure": i.get("figure"), "view": "camera" if i.get("view") == "camera" else "board", "speed": i.get("speed"),
                              "experiment": "step_test" if i.get("kind") == "step" else i.get("experiment"), "finished": i.get("finished"), "remark": i.get("remark"), "battery_start": i.get("battery_start"),
                              "battery_end": i.get("battery_end"), "total_s": s.get("total_s"), "track_s": s.get("track_s"), "touchdown_s": i.get("touchdown_s"),
                              "speed_mean_cm_s": s.get("speed_mean_cm_s"), "gap_mean_cm": s.get("gap_cm", {}).get("mean"), "gap_min_cm": s.get("gap_cm", {}).get("min")}

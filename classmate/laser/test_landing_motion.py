@@ -35,7 +35,7 @@ def step(r,t,width):
 
 class LandingTests(unittest.TestCase):
     def test_only_release_profiles(self):
-        self.assertEqual(set(PROFILES)-{"L67"},set(LASER_PROFILES.values()))  # L67 only to replay old logs
+        self.assertEqual(set(PROFILES),set(LASER_PROFILES.values()))
         self.assertFalse(PROFILES["L63"].landing_y)
         self.assertTrue(PROFILES["L65"].quick_pad)
         self.assertIn("landing_guard_rate",COLUMNS)

@@ -303,7 +303,7 @@ def main() -> None:
         help="Cruise speeds from profiles/speeds.yaml",
     )
     parser.add_argument("--drone", default=None, help="drone1, drone2 or auto (recognised by the Wi-Fi name); default: config.yaml")
-    parser.add_argument("--view", choices=["board", "camera"], default=None,
+    parser.add_argument("--view", choices=list(profiles.VIEWS), default=None,
                         help="Scoring view: board = corrected projection onto the board, camera = as seen in the camera picture")
     parser.add_argument("--experiment", default=None, help="Controller variant from profiles/experiments.yaml (ablation)")
     parser.add_argument("--step-test", action="store_true", help="Automatic step-response flight with several PID gains instead of the lap")

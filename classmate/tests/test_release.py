@@ -39,7 +39,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_laser_commands_and_shared_session(self):
         from field_profile import LASER_PROFILES
-        self.assertEqual(LASER_PROFILES, {"official": "L63", "backup": "L65", "new": "L68", "previous": "L66",
+        self.assertEqual(LASER_PROFILES, {"official": "L63", "backup": "L65", "new": "L68", "evening": "L67", "previous": "L66",
                                           "next_safe": "L69S", "next_fast": "L69F", "next_ultra": "L69U"})
         for role in LASER_PROFILES:
             for mode in ("SIM", "LIVE"):

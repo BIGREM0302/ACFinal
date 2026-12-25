@@ -17,7 +17,7 @@ FOLDER = FINAL_DIR / "profiles"
 POSE_FILE = FOLDER / "camera_pose.yaml"     # written by the one-key calibration (circle or square)
 CHOICE_FILE = FOLDER / "last_choice.yaml"   # what the menu used last
 SPEEDS = ("conservative", "safe", "fast", "ultra")
-VIEWS = ("board", "camera")
+VIEWS = ("board", "middle", "camera")
 
 
 def read(path: Path) -> Dict[str, Any]:

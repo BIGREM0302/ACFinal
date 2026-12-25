@@ -79,7 +79,7 @@ def render_hud(
     if geo:  # white line (cyan) and, for the corrected view, where the drone has to appear at its present distance (gold)
         cv2.polylines(left, [np.round(ref.waypoints_px).astype(np.int32).reshape(-1, 1, 2)], True, (255, 255, 0), 2, cv2.LINE_AA)
         goal = np.round(scene.line_in_picture(scene.line)).astype(np.int32)
-        if scene.view == "board":
+        if scene.view != "camera":
             cv2.polylines(left, [goal.reshape(-1, 1, 2)], True, (0, 190, 255), 2, cv2.LINE_AA)
         a, b = tuple(int(v) for v in goal[0]), tuple(int(v) for v in goal[min(6, len(goal) - 1)])
         cv2.arrowedLine(left, a, b, (0, 255, 0), 3, tipLength=0.5)

@@ -1,0 +1,37 @@
+# 選單的「預期得分」和 R 鍵（推薦設定）用的數字。
+# flown = 2026-12-25 實飛，依助教規則自己估的：[最低, 最高, 趟數]。sim = 只有模擬。
+# 新的飛行會自動記到 logs/scores.csv，選單會另外列出「這台電腦」的成績，這個檔案不用改。
+
+recommended:                       # 按 R 套用
+  circle: {speed: fast, view: board}
+  square: {speed: ultra, view: board}
+  other: {speed: safe, view: board}
+  laser: {laser: new, pace: fast, view: board}
+
+laps:                              # 成績（滿分 100），評分修正「開」、助教用投影算
+  circle:
+    conservative: {sim: 98}
+    safe: {sim: 99}
+    fast: {drone1: [100.0, 100.0, 1], drone2: [95.0, 99.4, 2]}
+    ultra: {drone1: [92.7, 98.3, 4], drone2: [88.9, 98.7, 3]}
+  square:
+    conservative: {sim: 98}
+    safe: {drone1: [99.0, 99.5, 4], drone2: [98.1, 99.4, 2]}
+    fast: {drone1: [98.6, 100.0, 7], drone2: [99.6, 99.6, 1]}
+    ultra: {drone1: [99.5, 100.0, 4], drone2: [98.0, 100.0, 3]}
+
+views:                             # 同一趟：助教用投影算、助教直接看攝影機畫面算
+  board: [99, 80]
+  middle: [92, 94]
+  camera: [82, 99]
+
+laser:                             # 計分秒數，越小越好。done = 飛到 C 的趟數，pad = 停在平台上的趟數
+  new: {drone1: {score: [12.8, 23.5], n: 3, done: 2, pad: 2}, drone2: {score: [13.3, 24.0], n: 6, done: 5, pad: 4}}
+  evening: {drone1: {score: [12.4, 21.4], n: 5, done: 5, pad: 4}, drone2: {score: [12.7, 16.6], n: 6, done: 6, pad: 5}}
+  previous: {drone1: {score: [12.7, 17.2], n: 10, done: 10, pad: 10}, drone2: {score: [13.0, 17.2], n: 9, done: 7, pad: 4}}
+  backup: {drone1: {score: [12.8, 16.3], n: 3, done: 3, pad: 2}, drone2: {score: [15.8, 15.8], n: 1, done: 1, pad: 0}}
+  official: {drone1: {score: [14.5, 21.6], n: 11, done: 11, pad: 5}, drone2: {score: [13.3, 24.6], n: 10, done: 8, pad: 4}}
+  next_safe: {sim: 14.1}
+  next_fast: {sim: 12.1}
+  next_ultra: {sim: 10.8}
+laser_sim_reference: 14.4          # L68 在同一個模擬裡的秒數

@@ -19,7 +19,7 @@ from track_extractor import SceneReference
 
 Vec2 = Tuple[float, float]
 DRONE_W = 17.5  # width of the Tello with propeller guards [cm]
-VIEW_NAMES = {"camera": "攝影機畫面（不修正）", "board": "正對板子（投影修正）"}
+VIEW_NAMES = {"camera": "攝影機畫面（不修正）", "board": "正對板子（投影修正）", "middle": "折衷（修正一半）"}
 
 
 class FlatScene:
@@ -61,7 +61,8 @@ class BoardScene:
         self.view = str(cfg["project"].get("scoring_view", "board")).lower()
         self.gap_ref = float(g.get("body_board_cm", 65.0))
         self.scale = (self.cam.distance - self.gap_ref) / self.cam.distance  # cm of flight per cm seen on the board
-        cfg["project"]["view_gain"] = 1.0 if self.view == "board" else round(1.0 / self.scale, 4)
+        self.half = (self.cam.distance - 0.5 * self.gap_ref) / self.cam.distance   # "middle": corrected for half of the distance
+        cfg["project"]["view_gain"] = 1.0 if self.view == "board" else round((self.half if self.view == "middle" else 1.0) / self.scale, 4)
         cfg["project"]["camera_fit"] = self.cam.to_dict()
 
         line = self.cam.to_plane(ref.waypoints_px)
@@ -70,7 +71,8 @@ class BoardScene:
         self.ref = replace(ref, waypoints_px=self.line, circle_params=None)
         self.launch = (float(self.line[0, 0]), float(self.line[0, 1]))   # where the lap starts, control coordinates
         fx = self.cam.foot[0]
-        self.launch_x = self.launch[0] if self.view == "board" else fx + (self.launch[0] - fx) * self.scale  # on the floor
+        k = 1.0 if self.view == "board" else self.scale / self.half if self.view == "middle" else self.scale
+        self.launch_x = self.launch[0] if self.view == "board" else fx + (self.launch[0] - fx) * k  # on the floor
         self.place_px = tuple(float(v) for v in self.cam.to_picture([(self.launch_x, -5.0)], self.cam.distance - self.gap_ref)[0])
         self.size = SilhouetteWidth()
         for f in frames:
@@ -93,8 +95,8 @@ class BoardScene:
 
     def _launch_index(self, line: np.ndarray, height: float) -> int:
         """Point on the right-hand side where the line climbs through the hovering height (counter-clockwise lap)."""
-        if self.view == "camera":
-            height = self.cam.height + (height - self.cam.height) / self.scale
+        if self.view != "board":
+            height = self.cam.height + (height - self.cam.height) * (self.half if self.view == "middle" else 1.0) / self.scale
         y, nxt = line[:, 1], np.roll(line, -1, axis=0)
         up = np.where((y >= -height) & (nxt[:, 1] < -height))[0]
         if not len(up):
@@ -136,7 +138,8 @@ class BoardScene:
         c = self.cam.to_plane([px])[0]
         if self.view == "camera":
             return float(c[0]), float(c[1])
-        return self.cam.project((float(c[0]), float(c[1])), self.gap_ref if self.gap_cm is None else self.gap_cm)
+        gap = self.gap_ref if self.gap_cm is None else self.gap_cm
+        return self.cam.project((float(c[0]), float(c[1])), 0.5 * gap if self.view == "middle" else gap)
 
     def to_picture(self, p: Optional[Vec2]) -> Optional[Vec2]:
         """Where a point of the control coordinates appears in the picture (for the drone at its present distance)."""
@@ -148,7 +151,8 @@ class BoardScene:
     def line_in_picture(self, pts: np.ndarray) -> np.ndarray:
         if self.view == "camera":
             return self.cam.to_picture(pts)
-        return self.cam.to_picture(pts, self.cam.distance - (self.gap_ref if self.gap_cm is None else self.gap_cm))
+        gap = self.gap_ref if self.gap_cm is None else self.gap_cm
+        return self.cam.to_picture(pts, self.cam.distance - (0.5 * gap if self.view == "middle" else gap))
 
     def record(self, raw_px: Optional[Vec2]) -> Dict[str, float]:
         """Both views of the drone and the distance sensors, for the log."""
