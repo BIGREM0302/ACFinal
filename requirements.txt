@@ -4,3 +4,4 @@ scipy>=1.10.0
 PyYAML>=6.0
 pandas>=1.5
 matplotlib>=3.6
+xlsxwriter>=3.0

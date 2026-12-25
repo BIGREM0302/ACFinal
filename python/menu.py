@@ -409,7 +409,7 @@ def main() -> None:
         elif k == "t":
             run_classmate("python/field_session.py")
         elif k == "o":
-            subprocess.run(["cmd", "/c", "old_menu.bat"], cwd=str(FINAL_DIR))
+            subprocess.run(["cmd", "/c", "archive\\old_menu.bat"], cwd=str(FINAL_DIR))
         save_choice(choice)
         if k in tuple("1234567mtw"):
             ask("\n  按 Enter 回選單…")

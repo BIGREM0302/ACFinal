@@ -1,6 +1,7 @@
 @echo off
-cd /d "%~dp0"
-set "PY_EXE=C:\Users\maxch\miniconda3\envs\bci_env\python.exe"
+cd /d "%~dp0.."
+set "PY_EXE=.venv\Scripts\python.exe"
+if not exist "%PY_EXE%" set "PY_EXE=%USERPROFILE%\miniconda3\envs\bci_env\python.exe"
 if not exist "%PY_EXE%" set "PY_EXE=python"
 
 :menu

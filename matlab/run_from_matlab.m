@@ -6,8 +6,8 @@ thisDir = fileparts(mfilename('fullpath'));
 finalDir = fileparts(thisDir);
 mainPy = fullfile(finalDir, 'python', 'main.py');
 
-% 優先使用已安裝 OpenCV/SciPy/PyYAML 的 bci_env Python
-pyExe = 'C:\Users\maxch\miniconda3\envs\bci_env\python.exe';
+% 優先使用 setup.bat 建立的 Python 環境
+pyExe = fullfile(finalDir, '.venv', 'Scripts', 'python.exe');
 if ~isfile(pyExe)
     pyExe = 'python';
 end

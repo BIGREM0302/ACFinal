@@ -1,4 +1,9 @@
-# Windows batch and settings files must keep CRLF, also after switching branches (core.autocrlf=input)
+# Windows batch and settings files must keep CRLF, also after switching branches and with any core.autocrlf
 *.bat text eol=crlf
+*.cmd text eol=crlf
 config.yaml text eol=crlf
 config.backup.yaml text eol=crlf
+*.py text eol=lf
+*.md text eol=lf
+*.pptx binary
+*.npz binary

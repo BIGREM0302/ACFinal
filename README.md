@@ -146,4 +146,4 @@ L68 還沒實飛。依實測漂移的模擬：L66 86/120、L67 113/120、L68 217
 
 - `config.yaml` 共用設定；`profiles/` 無人機、評分、速度、對照實驗、步階試飛的設定。每趟實際使用的設定都會存在該趟資料夾。
 - `python/` 主程式；`python/merge_benchmark.py` 大量模擬；`python/flight_report.py` 報告。
-- `old_menu.bat`、`matlab/`、`docs/old/` 舊版工具與文件。`config.backup.yaml` 是現場備份，不要覆蓋。
+- `archive/` 舊版工具、文件和紀錄，`matlab/` MATLAB 分析程式，`docs/course/` 課程講義。`config.backup.yaml` 是現場備份，不要覆蓋。

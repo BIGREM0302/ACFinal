@@ -616,7 +616,7 @@ def main() -> None:
     ap.add_argument("--config", default=None)
     ap.add_argument("--n", type=int, default=40, help="simulated flights per controller")
     ap.add_argument("--workers", type=int, default=6)
-    ap.add_argument("--out", default=str(FINAL_DIR / "report_figures"))
+    ap.add_argument("--out", default=str(FINAL_DIR / "archive" / "report_figures"))
     ap.add_argument("--only", default="0,1,2,3,4,5,6,7,8", help="comma list of figure numbers")
     ap.add_argument("--flight", default=None, help="log folder for figure 7 (default: newest real flight)")
     args = ap.parse_args()

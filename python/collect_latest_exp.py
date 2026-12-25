@@ -10,7 +10,7 @@ import numpy as np
 
 FINAL_DIR = Path(__file__).resolve().parent.parent
 LOGS_DIR = FINAL_DIR / "logs"
-LATEST_DIR = FINAL_DIR / "latest_exp"
+LATEST_DIR = FINAL_DIR / "archive" / "latest_exp"
 MODE_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("theme1", ("theme1", "theme1_circle", "theme1_square")),
     ("theme2_race", ("theme2_race", "theme2")),

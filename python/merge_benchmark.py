@@ -22,6 +22,7 @@ from board_geometry import BoardCamera
 from config_loader import load_config
 from mission_manager import MissionManager, MissionPhase
 from scene import FIGURES, BoardScene, figure
+from score import score_lap
 from tello_twin import TelloTwin, board_params
 from track_extractor import SceneReference, _orient_and_roll_closed_loop, _resample_by_spacing, _smooth_corners_within_band
 
@@ -145,6 +146,8 @@ def fly(opt: Dict[str, Any]) -> Dict[str, float]:
     miss = float((np.hypot(pts[:, None, 0] - way[None, :, 0], pts[:, None, 1] - way[None, :, 1]).min(1) > 4.0).sum())
     m = dict(ok=float(done), crash=float(r["crashed"]), wall=float(r["wall"]), total=float(a[-1, 0]), gap_min=float(a[:, 6].min()),
              gap_err=float(np.sqrt(np.mean((a[:, 7] - a[:, 6]) ** 2))), guard=float(a[:, 12].sum()), min_h=float(-a[:, 3].max()), lap=float(a[-1, 11]), miss=miss)
+    g = score_lap(a[:, 0], a[:, col[0]], a[:, col[1]], r["line"])
+    m.update(grade=g["grade"] if g and not r["crashed"] else 0.0, g_rmse=g["rmse_cm"] if g else np.nan, g_time=g["time_s"] if g else np.nan, g_fin=float(bool(g and g["finished"])))
     if trk.sum() > 10:
         on = trk | (a[:, 11] > 0.02)
         m.update(track=float(a[trk, 0][-1] - a[trk, 0][0]), rmse=float(np.sqrt(np.mean(e[trk] ** 2))), emax=float(e[trk].max()),
@@ -156,6 +159,10 @@ def fly(opt: Dict[str, Any]) -> Dict[str, float]:
 def show(label: str, f: List[Dict[str, float]]) -> None:
     g = [q for q in f if q["ok"] and "rmse" in q] or [dict(total=np.nan, track=np.nan, rmse=np.nan, emax=np.nan, rmse_all=np.nan, in25=np.nan, in5=np.nan, start=np.nan, gap_err=np.nan, vmax=np.nan, vdown=np.nan, miss=np.nan)]
     c = lambda k: np.array([q[k] for q in g])
+    q = [q for q in f if "grade" in q]
+    v = lambda k: np.array([r[k] for r in q])
+    if q:
+        print(f"{label:28s} 成績 {v('grade').mean():5.1f}（最低 {v('grade').min():5.1f}）RMSE {np.nanmean(v('g_rmse')):4.2f} cm，{np.nanmean(v('g_time')):4.1f} 秒，飛滿一圈 {v('g_fin').sum():.0f}/{len(q)}")
     print(f"{label:40s} ok {len([q for q in f if q['ok']]):3d}/{len(f):3d} crash {sum(q['crash'] for q in f):.0f} wall {sum(q['wall'] for q in f):.0f} | total {c('total').mean():5.1f} (p95 {np.percentile(c('total'), 95):5.1f}) "
           f"join {c('start').mean():4.1f} | RMSE {c('rmse_all').mean():4.2f} (p95 {np.percentile(c('rmse_all'), 95):4.2f}) max {c('emax').mean():4.1f} (p95 {np.percentile(c('emax'), 95):4.1f}) | <=2.5 {100 * c('in25').mean():3.0f}% <=5 {100 * c('in5').mean():3.0f}% | not flown {c('miss').mean():3.0f} cm (max {c('miss').max():3.0f}) | "
           f"gap min {min(q['gap_min'] for q in f):3.0f} err {c('gap_err').mean():4.1f} | v {c('vmax').mean():3.0f} down {c('vdown').mean():3.0f} low {min(q['min_h'] for q in f):3.0f} guard {np.mean([q['guard'] for q in f]):.1f}", flush=True)
@@ -172,8 +179,11 @@ def main() -> None:
     ap.add_argument("--slip", type=float, default=0.0)
     ap.add_argument("--hold", type=float, default=0.8)
     ap.add_argument("--set", action="append", default=[], help="setting to override, e.g. controller.gap_hold.kp=0.5")
+    ap.add_argument("--check", action="store_true", help="short standard set for run_tests.py: exit code 1 when a flight falls or is too inaccurate")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     a = ap.parse_args()
+    if a.check:
+        a.speeds, a.views, a.n = ",".join(profiles.SPEEDS), "board", 6
     import yaml
 
     extra = {k: yaml.safe_load(v) for k, v in (q.split("=", 1) for q in a.set)}
@@ -188,9 +198,14 @@ def main() -> None:
                         drones = [int(v) for v in a.drones.split(",")]
                         jobs = [dict(figure=fig, speed=speed, view=view, drone=drones[s % len(drones)], seed=s, experiment=ex, slip=a.slip, hold=a.hold, set=extra) for s in range(a.n)]
                         todo.append((f"{fig} {speed} {view} {ex}", [pool.submit(fly, j) for j in jobs]))
+        bad = 0
         for label, fs in todo:
-            show(label, [f.result() for f in fs])
+            rs = [f.result() for f in fs]
+            show(label, rs)
+            bad += sum(not r["ok"] or r["crash"] > 0 or not r["g_fin"] or r["g_rmse"] > 9.0 for r in rs)
     print(f"elapsed {time.time() - t0:.0f}s")
+    if a.check and bad:
+        raise SystemExit(f"{bad} simulated flights fell, did not finish the lap or were too far from the line")
 
 
 if __name__ == "__main__":
