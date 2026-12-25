@@ -16,3 +16,6 @@ Thumbs.db
 # Settings of this computer / this set-up
 profiles/last_choice.yaml
 profiles/camera_pose.yaml
+
+# Generated for the report (figures, tables, slides); can be made again with collect.py and figures.py
+report_mode/output/
