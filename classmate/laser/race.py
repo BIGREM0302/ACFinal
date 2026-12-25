@@ -11,6 +11,7 @@ from pad_control import PadControl
 from pad_edges import PadBelief, PadEdges
 from red_line import RedLine
 from early_lap import EarlyLap
+from quick_start import QuickStart
 from mission_manager import MissionPhase
 from square_mission import MissionManager
 from square_predict import DelayedAxis
@@ -73,6 +74,7 @@ class Profile:
     red_line: dict = None             # speeds of the path controller for the red section, None = corner by corner as L68
     corner_lead_cm: float = 4.        # corner above the black block: how much of the expected way counts as flown
     speed_C: tuple = (50., 36.)       # above C [cm/s]: distance to the board settled, not settled
+    quick_start: bool = False         # commands from 2.2 s after the take-off on, whatever the height, see quick_start.py
     calm_land: bool = False           # stand still above the middle of the platform before LAND, less strict only after a while
 
 
@@ -87,9 +89,13 @@ PROFILES = {"L63": Profile(), "L65": Profile(landing_y=True, quick_pad=True),
                            steady_land=True, corner_push_cm=8., pad_slide_cm=5., dwell_s=.3, wait_height=34.,
                            low_height=26., low_tolerance=10., rest_cm=(4.,7.), land_speed=9., wake_start=True,
                            drone_cm=17.7, far_side_growth=.025, pad_sigma_cm=9.)}
-# L69 = L68 with the distance control repaired and a calm landing. The paces F and U also fly faster.
-PROFILES["L69S"] = replace(PROFILES["L68"], pace="SAFE", wide_depth=True, light_memory_s=4., calm_land=True, pad_slide_cm=-1.,
-                           dwell_s=.8, rest_cm=(3.,5.), land_speed=6., align_max_s=11.)
+# L69 = L68 with an earlier start, the red section flown by the path controller of the laps, the distance control repaired
+# and a calm landing. The paces F and U also fly faster and do not stop above B.
+PROFILES["L69S"] = replace(PROFILES["L68"], pace="SAFE", quick_start=True, handoff_s=2.2, wide_depth=True, light_memory_s=4.,
+                           calm_land=True, pad_slide_cm=-1., dwell_s=.8, rest_cm=(3.,5.), land_speed=6., align_max_s=11.,
+                           red_line=dict(cruise_vx_cm_s=50., climb_cm_s=46., descent_cm_s=30., accel_tangent_cm_s2=70.,
+                                         accel_corner_cm_s2=70., finish_speed_cm_s=40., launch_speed_cm_s=55., path_smooth_cm=4.,
+                                         rc_limits=dict(max_x=50, max_z_up=68, max_z_down=45)))
 PROFILES["L69F"] = replace(PROFILES["L69S"], pace="FAST", flow_B=True, corner_lead_cm=12., guide_kp_scale=1.7, light_limits=(52,56),
                            speed_C=(58.,44.),
                            red_line=dict(cruise_vx_cm_s=62., climb_cm_s=56., descent_cm_s=30., accel_tangent_cm_s2=90.,
@@ -105,6 +111,8 @@ PLACEMENT_SHIFT_CM=-2.
 def launch_observer(code):
     # Isolated to this driver instance. Preserve S16 image, ToF, attitude,
     # duration and freshness checks as well as the normal SDK reply path.
+    if PROFILES[code].quick_start:
+        return QuickStart(PROFILES[code].handoff_s)
     observer=EarlyLap("S16")
     observer.delay=PROFILES[code].handoff_s
     return observer
@@ -361,7 +369,11 @@ class Race:
         c=self.c
         speed=self.tune.red_speed
         v=c.vertices
-        if self.line and self.phase in ("LEFT","UP2","RIGHT"):
+        if self.tune.quick_start and self.phase=="UP1":
+            # A quarter of the take-offs end below 72 cm: climb inside the lower red bar before turning left
+            if valid and self.too_low<8. or t-self.events["UP1"]>5.:
+                self.switch(t,"LEFT")
+        elif self.line and self.phase in ("LEFT","UP2","RIGHT"):
             while self.phase!=self.line.leg:
                 self.switch(t,{"LEFT":"UP2","UP2":"RIGHT","RIGHT":"ARC"}[self.phase])
         # Use each actual leg before releasing the next axis. Z is negative above ground.
@@ -519,6 +531,14 @@ class Race:
     def link_lost(self):
         return self.tune.steady_land and self.state_age>.5
 
+    @property
+    def too_low(self):
+        """How far [cm] below the middle of the first bar the drone will be in 0.3 s."""
+        return self.pos[1]+.3*self.axes[1].velocity-self.c.vertices[1,1]
+
+    def line_rc_up(self):
+        return min(62.,30.+1.6*max(0.,self.too_low))
+
     def wake(self,t):
         """The firmware ignores commands until its own take-off is complete. Forget what was sent before."""
         if self.awake:
@@ -527,7 +547,8 @@ class Race:
         if self.wake_from is None:
             self.wake_from=(t,self.pos.copy())
         moved=self.pos[0]-self.wake_from[1][0]
-        if (abs(ax.velocity)>9. and abs(moved)>2. and moved*ax.velocity>0) or t-self.wake_from[0]>3.5:
+        climbs=(self.tune.quick_start and self.phase=="UP1" and self.axes[1].velocity<-20. and self.pos[1]-self.wake_from[1][1]<-4.)
+        if (abs(ax.velocity)>9. and abs(moved)>2. and moved*ax.velocity>0) or climbs or t-self.wake_from[0]>3.5:
             self.awake=True
             # From here on the last command acts; start the model with the measured speed
             for a,rc in zip(self.axes,(self.rc_sent[0],-self.rc_sent[2])):
@@ -639,7 +660,7 @@ class Race:
                 d.rc_limits.update(max_x=limits[0],max_z=limits[1])
                 follow=self.on_line
                 if follow:
-                    red=self.line.step(t,dt,self.pos,valid)
+                    red=self.line.step(t,dt,self.pos,valid,self.axes[1].velocity)
                     self.goal=self.line.target
                     d.rc_limits.update(max_x=100,max_z=100)
                 ux=self.axes[0].drive(self.goal[0],self.speed[0])
@@ -648,7 +669,9 @@ class Race:
                 uz=self.axes[1].drive(self.goal[1]+self.pad.log.landing_z_lead,self.speed[1])
                 if follow:
                     ux,uz=red
-                if not self.awake:
+                if self.tune.quick_start and self.phase=="UP1":
+                    uz=-self.line_rc_up()
+                elif not self.awake and not (self.tune.quick_start and follow):
                     uz=max(-18.,min(18.,uz))    # acts all at once when the firmware lets go
                 self.rc=d._map_xz_to_rc(ux,uz,d._compute_depth_u_y())
                 if self.tune.wide_depth and d.depth_valid:

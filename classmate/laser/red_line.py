@@ -1,4 +1,4 @@
-"""L69, paces F and U: the red line from the first corner to B, flown by the path controller of the circle and the square.
+"""L69: the red line from the first corner to B, flown by the path controller of the circle and the square.
 
 Until L68 the red section was a chain of target points: aim at the next corner, turn when it is near. That is quick on the
 bars, but on the arc the drone runs wide or cuts inside as soon as it goes faster than about 40 cm/s. The controller of the
@@ -52,18 +52,24 @@ class RedLine:
         ends = np.r_[0., np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]
         self.ends = ends[1:4]                        # way flown at the end of LEFT, UP2 and RIGHT
         self.s = 0.
+        self.bar_z = float(line[0, 1])
 
-    def step(self, t, dt, p, valid):
-        """Command (right, down) in RC units."""
+    def step(self, t, dt, p, valid, vz=0.):
+        """Command (right, down) in RC units. vz = measured vertical speed [cm/s], + = down."""
         pc = self.pc
         pc.observe(t, tuple(map(float, p)) if valid else None)
         out = pc.step(t, dt)
         self.target = np.array(out.target_cm)
         if pc.stage in ("merge", "track"):
             self.s = max(self.s, pc.ref.s_offset + pc.dbg.get("lap", 0.) * pc.geo.length)
+        down = out.u_z
+        if pc.stage == "launch":
+            # It does not obey yet. Whatever is sent acts at once when it does: take the height of the bar right away
+            wanted = max(-35., min(35., 1.6 * (self.bar_z - p[1] - .3 * vz)))
+            down = pc.mz.to_rc(wanted, pc.h(p[1]), 6.)
         lim = self.limits
         return (max(-lim["max_x"], min(lim["max_x"], out.u_x)),
-                max(-lim["max_z_up"], min(lim["max_z_down"], out.u_z)))
+                max(-lim["max_z_up"], min(lim["max_z_down"], down)))
 
     @property
     def leg(self):

@@ -60,8 +60,13 @@ class Plant:
 class Drone:
     """What Race needs from the driver, plus the true state."""
 
-    def __init__(self, c, rng, number):
-        self.c, self.rng, self.number = c, rng, number
+    # Lap flights, commands from 2.3 s on (82 flights): when the drone begins to obey [s], height at that time [cm]
+    OBEYS = ((0, .1, .25, .5, .75, .9, 1), (2.3, 2.42, 2.5, 2.7, 3.15, 3.7, 4.2))
+    HEIGHT = ((0, .05, .1, .25, .5, .75, .9, .95, 1), (23, 51, 58, 72, 80, 84, 91, 95, 131))    # after 2.3 s, all 62 flights
+    CLIMB = ((0, .05, .1, .25, .5, .75, .9, .95, 1), (-17, -11, -7, -1, 5, 9, 10, 11, 12))      # [cm/s] by itself until it obeys
+
+    def __init__(self, c, rng, number, quick=False):
+        self.c, self.rng, self.number, self.quick = c, rng, number, quick
         self.x_cm = c.start_x - 2. + rng.normal(0, 3.)
         self.y_cm = 0.
         self.depth_cm = c.nominal - 7. + rng.normal(0, 4.)
@@ -69,6 +74,10 @@ class Drone:
         self.is_flying, self.takeoff_pending = False, True
         # When it obeys rc after the start: a quarter of the flights before 2.9 s, half before 3.4 s, one in ten after 5.3 s
         self.wake = 2.15 + max(.35, min(8., 1.2 * math.exp(.75 * rng.normal())))
+        self.start = 2.15
+        if quick:
+            self.start, self.climb = 2.2, np.interp(rng.random(), *self.CLIMB)
+            self.top, self.wake = np.interp(rng.random(), *self.HEIGHT), max(2.3, np.interp(rng.random(), *self.OBEYS))
         self.plants = [Plant(rng, *PLANT[number][k]) for k in "xzy"]
         self.rc = (0, 0, 0, 0)
         self.last_t = 0.
@@ -80,7 +89,7 @@ class Drone:
                     state_age_ms=self.age * 1e3 + 20.)
 
     def try_early_lap(self, *_):
-        if self.last_t >= 2.15:
+        if self.last_t >= self.start:
             self.is_flying, self.takeoff_pending = True, False
             return True
         return False
@@ -94,6 +103,8 @@ class Drone:
             self.y_cm = -self.top * min(1., max(0., (t - .8) / 1.2)) ** .8
             return
         if t < self.wake:
+            if self.quick:
+                self.y_cm -= self.climb * DT
             self.x_cm += self.hover_drift[0] * DT
             self.depth_cm += self.hover_drift[1] * DT
             return
@@ -138,7 +149,7 @@ def fly(job):
         r = R.Race(cfg, c, code)
     H, Hx = c.deck_depth, r.D[0]                            # true place of the platform = the one the program measured ...
     H, Hx = H + rng.normal(0, 3.), Hx + rng.normal(0, 1.5)  # ... with the error of that measurement
-    d = Drone(c, rng, number)
+    d = Drone(c, rng, number, getattr(R.PROFILES[code], "quick_start", False))
     model = FieldModel(r)
     model.shift = (Hx - c.D[0], H - c.deck_depth)
     product = size_at_nominal(c, REAL_DRONE_CM, r.deck_ref) * c.nominal
