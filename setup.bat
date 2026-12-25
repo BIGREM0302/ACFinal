@@ -22,7 +22,12 @@ exit /b 1
 if not exist ".venv\Scripts\python.exe" %BASE% -m venv .venv
 if errorlevel 1 goto failed
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
+if not errorlevel 1 goto check
+echo Second try with the certificates of Windows.
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --use-feature=truststore -r requirements.txt
 if errorlevel 1 goto failed
+
+:check
 ".venv\Scripts\python.exe" python\check_setup.py
 if errorlevel 1 goto failed
 if not "%~1"=="nopause" pause
