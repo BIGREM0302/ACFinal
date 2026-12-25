@@ -77,7 +77,7 @@ def hover(axis: str, **want: Any) -> List[Dict[str, Any]]:
     """Measured responses with these gains (exp may be a tuple); the same gains flown in two experiments are put together."""
     out = []
     for r in results()["hover"]:
-        if r["axis"] == axis and all((r.get(k) in v) if isinstance(v, tuple) else (r.get(k) == v or abs(num(r.get(k)) - num(v)) < 1e-6) for k, v in want.items()):
+        if r["axis"] == axis and all((r.get(k) in v) if isinstance(v, (tuple, list)) else (r.get(k) == v or abs(num(r.get(k)) - num(v)) < 1e-6) for k, v in want.items()):
             out.append(r)
     return out
 
@@ -292,7 +292,7 @@ def fig_root_locus() -> None:
     """只用 P：根軌跡、臨界增益，以及實測響應算出的極點"""
     fig, axs = plt.subplots(1, 2, figsize=(8.4, 5.1))
     z = -math.log(SPEC["Mp"] / 100) / math.hypot(math.pi, math.log(SPEC["Mp"] / 100))
-    for ax, axis, name, lim, exps in zip(axs, "xz", ("水平", "垂直"), ((-2.6, 0.9, 3.4), (-3.9, 1.35, 5.1)), (((0.3, 0.6, 0.9, 1.2)), (1.0, 2.0, 3.0))):
+    for ax, axis, name, lim, exps, spot in zip(axs, "xz", ("水平", "垂直"), ((-1.75, 0.65, 2.9), (-2.6, 1.0, 5.1)), (((0.3, 0.6, 0.9, 1.2)), (1.0, 2.0, 3.0)), ((-1.72, 1.4), (-2.55, 1.9))):
         m = models()[axis]
         crit = results()["theory"]["critical"][axis]
         for delay, color, lw in ((0.0, "#a9aeb5", 2.0), (None, MODEL, 3.0)):
@@ -306,7 +306,7 @@ def fig_root_locus() -> None:
         yy = np.linspace(0, lim[2], 60)
         x0 = -np.maximum(3.0 / SPEC["ts"], yy * z / math.sqrt(1 - z * z))
         ax.fill_betweenx(yy, lim[0], np.maximum(x0, lim[0]), where=x0 > lim[0], color="#e6f5ef", lw=0)
-        ax.text(lim[0] * 0.97, lim[2] * 0.035, "符合規格", color="#007a5e", fontsize=14, fontweight="bold")
+        ax.text(*spot, "符合規格", color="#007a5e", fontsize=14, fontweight="bold")
         for k in exps:
             r = next(q for q in results()["theory"]["tests"] if q["exp"] == "A1" and q["axis"] == axis and abs(q["kp"] - k) < 1e-6)
             ax.plot(-r["sigma"], r["wd"], "o", ms=11, mfc="white", mec=MODEL, mew=2.4, zorder=5)
@@ -315,7 +315,7 @@ def fig_root_locus() -> None:
             if num(r["zeta"]) < 0.75:
                 ax.plot(-s, w, "o", ms=11, color=MEAS, mec="white", mew=1.2, zorder=6)
                 ax.plot([-s, -r["sigma"]], [w, r["wd"]], color=MUTED, lw=1.2, zorder=4)
-                ax.annotate(f"{k:g}", (-s, w), (7, 6), textcoords="offset points", fontsize=14, color=MEAS, fontweight="bold", path_effects=HALO, zorder=8)
+                ax.annotate(f"{k:g}", (-s, w), {2.0: (-17, 1), 3.0: (8, 6)}.get(k, (8, -9)), textcoords="offset points", va="center", fontsize=14, color=MEAS, fontweight="bold", path_effects=HALO, zorder=8)
         ax.plot(0, crit["w"], "X", ms=14, color=TRACK, mec="white", mew=1.2, zorder=9)
         ax.text(0.37 * lim[1], crit["w"] + 0.03 * lim[2], f"臨界\n{crit['with_delay']:.2f}", color=TRACK, fontsize=14, fontweight="bold", linespacing=1.1, va="top", path_effects=HALO)
         ax.set(xlim=lim[:2], ylim=(0, lim[2]), xlabel="實部（1/s）", title=f"{name}：只調 Kp")
@@ -908,6 +908,55 @@ def fig_parity() -> None:
     save(fig, "parity")
 
 
+def loop_row(name: str, exp: str, axis: str, titles: Sequence[str], said: Callable[[Dict[str, Any], List[Dict[str, Any]], np.ndarray], str],
+             size_in: Tuple[float, float]) -> None:
+    """One panel per test of A8 / A9: measured (before it has been flown: complete simulation) over the step of the identified model."""
+    spec = yaml.safe_load((HERE / "hover_tests.yaml").read_text(encoding="utf-8"))[exp]
+    size, t_end = float(spec[f"{axis}_step_cm"]), float(spec[f"{axis}_hold_s"])
+    gains = {k: config()["controller"]["predictive"][k] for k in "xz"}
+    fig, axs = plt.subplots(1, len(titles), figsize=size_in, sharey=True)
+    flown = waiting = False
+    for ax, q, title in zip(axs, tests(exp, axis), titles):
+        rows = hover(axis, exp=(exp,), label=(q["label"],)) + (hover(axis, exp=q["same_as"][:1], label=q["same_as"][1:]) if "same_as" in q else [])
+        real = bool(rows)
+        flown, waiting = flown or real, waiting or not real
+        sim = [r for r in results()["sim"]["hover"] if (r["exp"], r["axis"], r["label"]) == (exp, axis, q["label"])]
+        ax.axhspan(95, 105, color="#ececec", lw=0)
+        ax.axhline(100, color=INK, lw=1.4, ls=(0, (4, 3)))
+        for r in (rows if real else [r for r in sim if r.get("t")]):
+            ax.plot(r["t"], 100 * np.array(r["y"], float), color=MEAS if real else SIM, lw=1.6, alpha=0.75)
+        t, y = ct.simulate_step(config(), models(), gains, axis, size, t_end, test=q)
+        ax.plot(t, 100 * y / size, color=MODEL, lw=2.8, ls=(0, (5, 2)))
+        ax.set(xlim=(0, t_end), ylim=(-12, 160), xlabel="時間（s）")
+        ax.set_title(title, fontsize=14, pad=22)
+        ax.text(0.5, 1.03, ("實測 " if real else "模擬 ") + said(q, rows if real else sim, y), transform=ax.transAxes, ha="center", va="bottom", fontsize=12)
+    axs[0].set_ylabel(f"{'水平' if axis == 'x' else '垂直'} {size:.0f} cm\n位置（%）", fontsize=13)
+    if flown:
+        axs[0].plot([], [], color=MEAS, lw=1.6, label="實測")
+    if waiting:
+        axs[0].plot([], [], color=SIM, lw=1.6, label="模擬（還沒實飛）")
+    axs[0].plot([], [], color=MODEL, lw=2.8, ls=(0, (5, 2)), label="模型")
+    h, l = axs[0].get_legend_handles_labels()
+    fig.tight_layout(rect=(0, 0, 1, 0.92), w_pad=0.8)
+    fig.legend(h, l, loc="upper right", ncol=3, fontsize=13)
+    save(fig, name)
+
+
+def fig_lag() -> None:
+    """A8：同一組增益多延遲 150、300 ms，再加上延遲補償"""
+    pm = [theory("x", "A8", q["label"]).get("PM") for q in tests("A8", "x")]
+    title = [f"{q['label'].replace(' 補償', '＋補償')}" + (f"：相位裕度 {p:.0f}°" if p else "") for q, p in zip(tests("A8", "x"), pm)]
+    loop_row("lag", "A8", "x", title, lambda q, r, y: f"Mp {mean_sd([v['M_p_pct'] for v in r])[0]:.0f} %，模型 {100 * max(0.0, y.max() / 40.0 - 1):.0f} %", (12.1, 4.3))
+
+
+def fig_deadzone() -> None:
+    """A9：有無死區補償的垂直步階"""
+    def said(q: Dict[str, Any], r: List[Dict[str, Any]], y: np.ndarray) -> str:
+        return f"最後差 {abs(mean_sd([v['e_ss'] for v in r])[0]):.1f} cm，模型 {abs(15.0 - float(y[-24:].mean())):.1f} cm"
+
+    loop_row("deadzone", "A9", "z", ["PD＋死區補償", "PD，不補償", "PID，不補償"], said, (10.4, 3.9))
+
+
 def fig_lost_lift() -> None:
     """懸停時突然失去升力：油門全開仍然下墜"""
     from flight_report import Flight
@@ -947,6 +996,8 @@ def main() -> None:
     if "--list" in sys.argv:
         print("\n".join(f"  {k:<14s} {(v.__doc__ or '').strip()}" for k, v in FIGURES.items()))
         return
+    if not (OUT / "results.json").exists():
+        sys.exit("  還沒有整理過數據：先執行 report_mode/collect.py")
     names = [a for a in sys.argv[1:] if a in FIGURES] or list(FIGURES)
     with ProcessPoolExecutor(min(10, len(names)), initializer=_load) as ex:
         for line in ex.map(_run, names):

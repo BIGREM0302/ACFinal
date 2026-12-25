@@ -44,10 +44,12 @@ LAPS = {
     "C1": ("full", "fast", "正式設定重複飛（快速）"),
 }
 PLAN = [  # (experiment, how many complete sets until here), in the order in which they are flown
-    ("A1", 1), ("A3", 1), ("B0", 1), ("B1", 1), ("B2", 1), ("B3", 1), ("B4", 1), ("B5", 1), ("A2", 1), ("A4", 1), ("A5", 1),
-    ("B6", 1), ("B5", 2), ("B4", 2), ("B3", 2), ("B2", 2), ("B1", 2), ("B0", 2), ("C1", 3), ("A7", 1), ("A6", 1),
+    ("A1", 1), ("A3", 1), ("B0", 1), ("B1", 1), ("B2", 1), ("B4", 1), ("A2", 1), ("A8", 1), ("A9", 1), ("A4", 1), ("A5", 1), ("A7", 1),
+    # Repeated flights of one setting scatter by 0.36 cm RMSE, 0.7 s and 0.4 cm lag: three flights each show a difference of 1 cm,
+    # the 0.1-0.2 cm of B3, B5 and B6 (simulation) would need more than 40. Those three are flown last or left to the simulation.
+    ("B4", 2), ("B2", 2), ("B1", 2), ("B0", 2), ("C1", 3), ("A6", 1), ("B0", 3), ("B4", 3), ("B2", 3), ("B3", 1), ("B5", 1), ("B6", 1),
 ]
-MUST = 11   # the first entries of PLAN are the ones the report cannot do without
+MUST = 12   # the first entries of PLAN are the ones the report cannot do without
 PIECE_S = 30.0   # longest hover part of one flight: on 2026-12-25 drone 1 lost its lift after 23, 23, 29 and 42 s of flight
 Test = Tuple[str, str]   # (axis, label)
 _READ: Dict[Path, Dict[str, Any]] = {}
@@ -200,7 +202,7 @@ def patch(name: str, tests: Optional[List[int]] = None) -> Any:
     import experiments
     import flight_report
     import main
-    from signals import SignalMission
+    from signals import SignalMission, step_mission
 
     load = main.load_config
 
@@ -221,7 +223,7 @@ def patch(name: str, tests: Optional[List[int]] = None) -> Any:
         if spec["kind"] == "step":
             read = profiles.read
             experiments.profiles.read = lambda p: spec if Path(p).name == "step_test.yaml" else read(p)
-            main.StepTestMission = grounded(experiments.StepTestMission)
+            main.StepTestMission = grounded(step_mission(spec["tests"]))
         else:
             main.StepTestMission = grounded(SignalMission, spec)
             flight_report.fig_steps = lambda plt, f, specs: specs.update(step_tests=[])   # these are not steps, analysed later

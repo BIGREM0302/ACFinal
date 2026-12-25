@@ -43,6 +43,11 @@ class StepTestMission(MissionManager):
         d = 0.5 * side * self.size[axis]
         return (self.center[0] + d, self.center[1]) if axis == "x" else (self.center[0], self.center[1] - d)
 
+    def _stick(self, pc: Any, m: Any, obs: Any, i: int, test: Dict[str, Any], goal: float, dt: float) -> Tuple[float, float]:
+        """-> (stick, velocity command). Report mode replaces this for the experiments A8 and A9."""
+        w, self.integ = test_law(pc, m, obs, i, test, goal, self.integ, self.size["xz"[i]], dt)
+        return m.to_rc(w, pc.h(pc.oz.p), 2.0), w
+
     def _plan(self, dt: float, drone_px: Optional[Tuple[float, float]]) -> Tuple[Any, ...]:
         pc = self.pc
         active = pc.t is not None and pc.lost_s <= 0.40
@@ -92,8 +97,7 @@ class StepTestMission(MissionManager):
         u_x, u_z = pc.goto_point(goal)      # the other axis just holds its place
         i = 0 if axis == "x" else 1
         m, obs = (pc.mx, pc.ox) if i == 0 else (pc.mz, pc.oz)
-        w, self.integ = test_law(pc, m, obs, i, test, goal[i], self.integ, self.size[axis], dt)
-        u = m.to_rc(w, pc.h(pc.oz.p), 2.0)
+        u, w = self._stick(pc, m, obs, i, test, goal[i], dt)
         if i == 0:
             u_x = u
         else:

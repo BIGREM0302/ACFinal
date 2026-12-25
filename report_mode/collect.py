@@ -33,7 +33,7 @@ from path_controller import AxisModel  # noqa: E402
 LOGS, OUT = HERE / "logs", HERE / "output"
 HOVER: Dict[str, Any] = yaml.safe_load((HERE / "hover_tests.yaml").read_text(encoding="utf-8"))
 SPECS = ("t_r_s", "t_p_s", "M_p_pct", "t_s_s")
-STEPS, SIGNALS = ("A1", "A2", "A7"), ("A3", "A4", "A5", "A6")
+STEPS, SIGNALS = ("A1", "A2", "A7", "A8", "A9"), ("A3", "A4", "A5", "A6")
 FIT_FROM = {"x": 0.9, "z": 0.45}     # the damped sine is fitted from here on [s after the jump]: first the delay and the limits act
 WINDOWS_OPEN = ("20261225_212407", "20261225_212508", "20261225_212733", "20261225_212826", "20261225_212910", "20261225_212954")     # written down by hand
 nan = math.nan
@@ -64,7 +64,7 @@ def wave(t: np.ndarray, y: np.ndarray, w: float) -> complex:
 
 def dominant(m: AxisModel, q: Dict[str, Any]) -> Dict[str, float]:
     """Dominant poles of the linear model and what the formulas for a second-order system say about them."""
-    p = ct.closed_loop_poles(m, q["kp"], q["ki"], q["kd"], 0.0 if q.get("pred") else None)
+    p = ct.closed_loop_poles(m, q["kp"], q["ki"], q["kd"], 0.0 if q.get("pred") else m.delay_s + 0.5 * ct.DT + 0.001 * q.get("lag_ms", 0.0))
     p = p[np.abs(p) < 25.0]
     o = p[p.imag > 0.3]
     if not len(o):
@@ -91,7 +91,7 @@ def step_responses(t: np.ndarray, no: np.ndarray, pos: np.ndarray, ref: np.ndarr
         s = ct.step_specs(tt, y, size)
         late = tt >= FIT_FROM[axis]
         sig, wd, c = damped_sine(tt[late], y[late], w0)
-        r = {**{k: s[k] for k in SPECS}, "sigma": sig, "wd": wd, "centre": c - size}
+        r = {**{k: s[k] for k in SPECS}, "e_ss": s["e_ss_cm"], "sigma": sig, "wd": wd, "centre": c - size}
         if keep:
             r["t"], r["y"] = np.round(tt, 3).tolist(), np.round(y / size, 4).tolist()
         out.append(r)
@@ -126,7 +126,7 @@ def hover_flight(job: Tuple[str, str, List[Dict[str, str]]]) -> List[Dict[str, A
         m, first = f.models[k], int(r["test_no_first"])
         pos, ref = f["raw_x_cm" if k == "x" else "raw_y_cm"], f[f"{k}_ref"]
         base = {"exp": name, "axis": k, "label": r["test"], "run": run, "battery": int(r["battery_start"]),
-                **{g: q.get(g) for g in ("kp", "ki", "kd", "pred", "d", "v", "w", "ff", "amp")}}
+                **{g: q.get(g) for g in ("kp", "ki", "kd", "pred", "lag_ms", "dz", "d", "v", "w", "ff", "amp")}}
         if name in STEPS:
             d = dominant(m, q)
             w0 = d["wd"] if math.isfinite(d["wd"]) else 1.0
@@ -165,13 +165,20 @@ def lap_record(run: Path, name: str = "") -> Optional[Dict[str, Any]]:
     late = lambda k: np.interp(f.t, (f.t + f.models[k].delay_s)[np.isfinite(f[f"{k}_ref"])], f[f"{k}_ref"][np.isfinite(f[f"{k}_ref"])])
     has_ref = "x_ref" in f.col and np.isfinite(f["x_ref"][tr]).any()         # not in the records of the two older programs
     lag = np.hypot(late("x") - f.p[view][:, 0], late("z") - f.p[view][:, 1])[tr] if has_ref else np.array([nan])
-    q = response(f, view)["specs"]
+    r = response(f, view)
+    q = r["specs"]
+    # Across the line: while joining (Tello's own climb, then our controller) and during the lap, where it comes from cutting the corners
+    joined = f.t[f.track][0]
+    over = lambda part: 100.0 * max(0.0, float(r["c"][part].max()) - 1.0) if part.any() else nan
+    seen = np.diff(r["c"])[1:].max(initial=0.0) < 0.5               # otherwise the camera found the drone too late: no rise time
+    q["t_r_s"] = q["t_r_s"] if seen else nan
     rc = lambda k: np.abs(np.diff(f[k][tr])).sum() / max(1e-3, f.t[tr][-1] - f.t[tr][0])
     return {"exp": name, "run": run.name, "drone": f.info["drone"], "figure": f.info["figure"], "speed": f.info["speed"], "view": view,
             "experiment": f.info.get("experiment", "full"), "battery": f.info.get("battery_start"), "finished": s["finished"], "rmse": s["rmse_cm"],
             "time": s["time_s"], "grade": s["grade"], "max": s["max_cm"], "mean": s["mean_cm"], "lag": float(np.sqrt(np.nanmean(lag**2))) if has_ref else nan,
             "within_5": path_stats(f.e[view][tr]).get("within_5cm_pct"), "busy": float(rc("rc_a") + rc("rc_c")),
-            "speed_mean": float(np.nanmean(np.hypot(f["x_vest"], f["z_vest"])[tr])) if has_ref else nan, **{k: q[k] for k in ("t_d_s", *SPECS, "e_ss_cm")}}
+            "speed_mean": float(np.nanmean(np.hypot(f["x_vest"], f["z_vest"])[tr])) if has_ref else nan, **{k: q[k] for k in ("t_d_s", *SPECS, "e_ss_cm")},
+            "Mp_entry_pct": over(r["t"] < joined), "Mp_lap_pct": over(r["t"] >= joined)}
 
 
 def race_record(run: Path) -> Optional[Dict[str, Any]]:
@@ -219,7 +226,7 @@ class _Recorder:
     def __call__(self, cfg: Dict[str, Any], ref: Any, px2cm: float) -> Any:
         import experiments
         import profiles
-        from signals import SignalMission
+        from signals import SignalMission, step_mission
 
         spec = self.spec
         if spec["kind"] == "signal":
@@ -227,7 +234,7 @@ class _Recorder:
         else:
             read = profiles.read
             experiments.profiles.read = lambda p: spec if Path(p).name == "step_test.yaml" else read(p)
-            m = experiments.StepTestMission(cfg, ref, px2cm)
+            m = step_mission(spec["tests"])(cfg, ref, px2cm)
             experiments.profiles.read = read
         m.record, step = [], m.step
 
@@ -307,7 +314,7 @@ def simulations(n: int, workers: int) -> Dict[str, Any]:
             laps += [dict(base, tag=f"delay/{int(1000 * extra)}/{e or 'full'}", speed="fast", experiment=e, seed=s, extra_delay=extra) for s in range(n)]
     for gain in (0.6, 0.8, 1.0, 1.25, 1.5):
         laps += [dict(base, tag=f"gain/{gain}", speed="fast", seed=s, gain=gain) for s in range(n)]
-    hover = [(name, s, 1, p) for name in ("A1", "A2", "A3", "A4", "A7") for p in pieces(name) for s in range(n)]
+    hover = [(name, s, 1, p) for name in ("A1", "A2", "A3", "A4", "A7", "A8", "A9") for p in pieces(name) for s in range(n)]
     t0 = time.time()
     with ProcessPoolExecutor(workers) as ex:
         a = ex.map(sim_hover, hover, chunksize=2)
@@ -344,18 +351,20 @@ def theory(models: Dict[str, AxisModel]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"tests": [], "critical": {}, "program": {}}
     cfg = yaml.safe_load((HERE.parent / "config.yaml").read_text(encoding="utf-8"))
     gains = {k: cfg["controller"]["predictive"][k] for k in "xz"}
-    for name in ("A1", "A2", "A3", "A4", "A5", "A6", "A7"):
+    for name in HOVER:
         for q in HOVER[name]["tests"]:
             m = models[q["axis"]]
             row = {"exp": name, "axis": q["axis"], "label": q["label"], "kp": q["kp"], "ki": q["ki"], "kd": q["kd"], "pred": bool(q.get("pred")), **dominant(m, q)}
             if not q.get("pred"):
-                g = ct.margins(w, ct.pid_loop(m, q["kp"], q["ki"], q["kd"], w))
+                g = ct.margins(w, ct.pid_loop(m, q["kp"], q["ki"], q["kd"], w) * np.exp(-1j * w * 0.001 * q.get("lag_ms", 0.0)))
                 row.update(PM=g["pm"], GM=g["gm"], wc=g["wc"])
             if name in STEPS:                                     # step of the identified model with dead zone, limits and whole rc numbers
                 size = float(HOVER[name][f"{q['axis']}_step_cm"])
                 t, y = ct.simulate_step(cfg, models, gains, q["axis"], size, float(HOVER[name][f"{q['axis']}_hold_s"]), test=q)
                 row.update({f"model_{k}": v for k, v in ct.step_specs(t, y, size).items() if k in SPECS})
             kv = m.gain * q["kp"]
+            if not q.get("dz", True) and not q["ki"]:
+                row["stuck"] = m.deadzone_rc / q["kp"]            # below this error the stick stays inside the dead zone
             if q.get("type") == "dist":
                 row["steady"] = -q["d"] / kv if not q["ki"] else 0.0
             if q.get("type") == "ramp":
@@ -428,6 +437,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=max(1, min(12, (os.cpu_count() or 4) - 4)))
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
+    if not (LOGS / "collected.csv").exists():
+        sys.exit("  還沒有報告實驗的紀錄（report_mode/logs/collected.csv）。紀錄不在 git 裡：先用 run_report.bat 飛，或從飛過的電腦複製 report_mode/logs。")
     with (LOGS / "collected.csv").open(encoding="utf-8-sig", newline="") as f:
         rows = [r for r in csv.DictReader(f) if float(r["loop_hz"]) > 26.0]          # one flight ran on battery at 20 Hz: not comparable
     jobs: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
@@ -450,10 +461,10 @@ def main() -> None:
     (OUT / "results.json").write_text(json.dumps(clean(out), ensure_ascii=False), encoding="utf-8")
 
     step = [r for r in hover if r["exp"] in STEPS]
-    measured = group(step, ("axis", "kp", "ki", "kd", "label"), (*SPECS, "sigma", "wd", "centre"))
+    measured = group(step, ("axis", "kp", "ki", "kd", "label"), (*SPECS, "e_ss", "sigma", "wd", "centre"))
     only = lambda e: [{k: v for k, v in r.items() if not isinstance(v, list)} for r in hover if r["exp"] == e]
     write_workbook({
-        "steps_measured": measured, "steps_simulated": group([r for r in out["sim"]["hover"] if r["exp"] in STEPS], ("exp", "axis", "label"), (*SPECS, "sigma", "wd", "centre")),
+        "steps_measured": measured, "steps_simulated": group([r for r in out["sim"]["hover"] if r["exp"] in STEPS], ("exp", "axis", "label"), (*SPECS, "e_ss", "sigma", "wd", "centre")),
         "theory": out["theory"]["tests"], "disturbance": only("A3"), "ramp": only("A4"),
         "frequency": [{**{k: r[k] for k in ("exp", "axis", "w", "run")}, "G_dB": 20 * math.log10(r["G"][0]), "G_deg": r["G"][1], "T_dB": 20 * math.log10(r["T"][0]), "T_deg": r["T"][1]}
                       for r in hover if r["exp"] in ("A5", "A6")],

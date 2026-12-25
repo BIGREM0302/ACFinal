@@ -1,5 +1,6 @@
 # 生報告模式的定點實驗參數。只有 report_mode/lab.py 會讀這個檔，正式飛行完全不會用到。
 # 單位：kp = RC/cm、ki = RC/(cm*s)、kd = RC/(cm/s)；d、v = cm/s；w = rad/s；amp、half = cm
+# lag_ms = 控制器輸出多延遲幾毫秒（A8）；dz: false = 不補償死區（A9）；pred: true = 加延遲補償
 # same_as：同一台飛機在別的實驗已經飛過相同參數，不用再飛
 # 純 P 的理論臨界增益（模型）：水平約 1.62～1.74，垂直約 5.0～7.0。下面最大只用到水平 74 %、垂直 60 %。
 
@@ -96,3 +97,30 @@ A7:
     - {axis: z, label: "Z-N PID",    kp: 3.15, ki: 3.90, kd: 0.63}
     - {axis: z, label: "根軌跡 PID", kp: 2.20, ki: 0.40, kd: 0.50}
     - {axis: z, label: "PID + 延遲補償", kp: 3.10, ki: 0.60, kd: 1.00, pred: true}
+
+# 同一組增益，只把控制器的輸出多延遲一段時間：相位裕度約少 wc*T，超越量變大；加上延遲補償應該回到原本的形狀，只是晚一點
+A8:
+  label: "外加延遲與延遲補償"
+  kind: step
+  x_step_cm: 40.0
+  z_step_cm: 15.0
+  x_hold_s: 5.0
+  z_hold_s: 3.0
+  tests:
+    - {axis: x, label: "多 0 ms",       kp: 0.90, ki: 0.0, kd: 0.50, same_as: [A2, "Kd 0.5"]}
+    - {axis: x, label: "多 150 ms",     kp: 0.90, ki: 0.0, kd: 0.50, lag_ms: 150.0}
+    - {axis: x, label: "多 300 ms",     kp: 0.90, ki: 0.0, kd: 0.50, lag_ms: 300.0}
+    - {axis: x, label: "多 300 ms 補償", kp: 0.90, ki: 0.0, kd: 0.50, lag_ms: 300.0, pred: true}
+
+# 沒有死區反函數時，誤差小於 死區/Kp（11/2.2 = 5 cm）就推不動飛機；積分能慢慢補回來
+A9:
+  label: "死區補償"
+  kind: step
+  x_step_cm: 40.0
+  z_step_cm: 15.0
+  x_hold_s: 5.0
+  z_hold_s: 4.0
+  tests:
+    - {axis: z, label: "PD",            kp: 2.20, ki: 0.0, kd: 0.50}
+    - {axis: z, label: "PD 無死區補償",  kp: 2.20, ki: 0.0, kd: 0.50, dz: false}
+    - {axis: z, label: "PID 無死區補償", kp: 2.20, ki: 0.8, kd: 0.50, dz: false}

@@ -6,8 +6,9 @@ unchanged; this class only decides the wanted position and the control law, like
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
+from control_theory import TestLoop
 from experiments import StepTestMission
 from mission_manager import MissionManager, MissionPhase
 
@@ -33,6 +34,24 @@ def signal(q: Dict[str, Any], t: float) -> Tuple[float, float, float, int]:
         u, s = t - part * (run + q["dwell_s"]), 1.0 - 2.0 * part
         return (s * (q["v"] * u - half), s * q["v"], 0.0, part) if u < run else (s * half, 0.0, 0.0, part)
     return q["amp"] * math.sin(q["w"] * t), q["amp"] * q["w"] * math.cos(q["w"] * t), 0.0, 0 if q["w"] * t < 2.0 * math.pi else 1
+
+
+class LoopMission(StepTestMission):
+    """Step test with an added delay (A8) or without the inverse of the dead zone (A9)."""
+
+    def _restart(self) -> None:
+        super()._restart()
+        self._loop: Tuple[int, TestLoop] = (-2, TestLoop())
+
+    def _stick(self, pc: Any, m: Any, obs: Any, i: int, test: Dict[str, Any], goal: float, dt: float) -> Tuple[float, float]:
+        if self._loop[0] != self.no:
+            self._loop = (self.no, TestLoop())
+        u, w, self.integ = self._loop[1](pc, m, obs, i, test, goal, self.integ, self.size["xz"[i]], dt, pc.t, pc.h(pc.oz.p))
+        return u, w
+
+
+def step_mission(tests: List[Dict[str, Any]]) -> Any:
+    return LoopMission if any("lag_ms" in q or "dz" in q for q in tests) else StepTestMission
 
 
 class SignalMission(StepTestMission):

@@ -108,6 +108,8 @@ def export(axis: str, part: str, flights: List[Dict[str, Any]]) -> None:
 def main() -> None:
     (OUT / "data").mkdir(parents=True, exist_ok=True)
     runs = {e: sorted((LOGS / e).glob("*_live")) for e in sorted({*FIT["x"], *FIT["z"], *TEST})}
+    if not all(any(runs[e] for e in (*FIT[k],)) and any(runs[e] for e in TEST) for k in "xz"):
+        sys.exit("  系統識別需要 A 組的飛行紀錄（report_mode/logs）。紀錄不在 git 裡：先用 run_report.bat 飛，或從飛過的電腦複製。")
     runs["A1"] = [r for r in runs["A1"] if "183448" not in r.name]          # flown on battery at 20 Hz
     with ProcessPoolExecutor(10) as ex:
         flat = [r for v in runs.values() for r in v]

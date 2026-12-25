@@ -12,8 +12,9 @@ The controller of the program works on a predicted error; its loop transfer func
 from __future__ import annotations
 
 import copy
+from collections import deque
 from dataclasses import replace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -126,7 +127,7 @@ def simulate_step(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict
     obs.reset(0.0, 0.0)
     real, lim = AxisObserver(m, 1.0, 1.0), cfg["controller"]["predictive"]["rc_limits"]
     hi, lo = (lim["max_x"], lim["max_x"]) if axis == "x" else (lim["max_z_down"], lim["max_z_up"])
-    integ, pos, ts, xs = 0.0, 0.0, [], []
+    integ, pos, ts, xs, loop = 0.0, 0.0, [], [], TestLoop()
     for k in range(int(round(t_end / DT)) + 1):
         t = k * DT
         if k:
@@ -140,9 +141,8 @@ def simulate_step(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict
             w, integ = pc._axis(m, g, obs, i, integ, DT, (step, 0.0, 0.0, 0.0))
             blend = pc.blend[i]
         else:
-            w, integ = test_law(pc, m, obs, i, test, step, integ, step)
-            blend = 2.0
-        rc = max(-lo, min(hi, round(m.to_rc(w, 0.0, blend))))
+            u, w, integ = loop(pc, m, obs, i, test, step, integ, step, DT, t, 0.0)
+        rc = max(-lo, min(hi, round(u if test is not None else m.to_rc(w, 0.0, blend))))
         for o in (obs, real):
             o.push_command(t, m.to_w(rc, 0.0))
     return np.array(ts), np.array(xs)
@@ -160,6 +160,43 @@ def test_law(pc: PredictivePathController, m: AxisModel, obs: AxisObserver, i: i
     pc.dbg.update({f"{a}_e": e, f"{a}_ref": goal, f"{a}_p": w_p, f"{a}_i": integ, f"{a}_d": w_d, f"{a}_ff": 0.0, f"{a}_fb": w_p + w_d + integ,
                    f"{a}_est": obs.p, f"{a}_vest": v + d, f"{a}_pred": p, f"{a}_dist": 0.0})
     return max(-lim, min(lim, w_p + w_d + integ)), integ
+
+
+class _Ahead:
+    """The observer for a loop with an added delay: it also looks through the commands that have not left yet."""
+
+    def __init__(self, obs: AxisObserver, wait: Deque[Tuple[float, float]], lag: float):
+        self.obs, self.wait, self.lag = obs, wait, lag
+        self.p, self.v, self.a, self.d = obs.p, obs.v, obs.a, obs.d
+
+    def lookahead(self, tau: float) -> Tuple[float, float, float, float]:
+        sent = self.obs.cmds
+        self.obs.cmds = deque([*sent, *self.wait])
+        try:
+            return self.obs.lookahead(tau + self.lag)
+        finally:
+            self.obs.cmds = sent
+
+
+class TestLoop:
+    """test_law and the way to the stick. Two report experiments change something here, without them it is the plain step test:
+    `lag_ms` holds the velocity command back (A8), `dz: false` leaves out the inverse of the dead zone (A9)."""
+
+    def __init__(self) -> None:
+        self.wait: Deque[Tuple[float, float]] = deque()      # (time at which it leaves, velocity command)
+        self.now = 0.0
+
+    def __call__(self, pc: PredictivePathController, m: AxisModel, obs: AxisObserver, i: int, test: Dict[str, Any], goal: float, integ: float,
+                 step: float, dt: float, t: float, h: float) -> Tuple[float, float, float]:
+        """-> (stick, velocity command that leaves now, integral)"""
+        lag = 0.001 * float(test.get("lag_ms", 0.0))
+        w, integ = test_law(pc, m, _Ahead(obs, self.wait, lag) if lag else obs, i, test, goal, integ, step, dt)
+        if lag:
+            self.wait.append((t + lag, w))
+            while self.wait and self.wait[0][0] <= t + 1e-6:
+                self.now = self.wait.popleft()[1]
+            w = self.now
+        return m.to_rc(w, h, 2.0) if test.get("dz", True) else w / m.k(h), w, integ
 
 
 def step_specs(t: np.ndarray, y: np.ndarray, step: float, band: float = 0.05, tail_s: float = 0.8) -> Dict[str, float]:
