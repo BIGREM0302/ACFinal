@@ -26,6 +26,7 @@ sys.path[:0] = [str(HERE.parent / "python"), str(HERE)]
 import yaml  # noqa: E402
 
 import profiles  # noqa: E402
+import score  # noqa: E402
 from mission_manager import MissionPhase  # noqa: E402
 from signals import duration  # noqa: E402
 
@@ -86,6 +87,10 @@ def check(run: Path, name: str) -> Dict[str, Any]:
     else:
         if not info["finished"]:
             why.append("中途結束")
+        else:
+            g = score.lap_flight(run)
+            if g is None or not g["board"]["finished"]:
+                why.append(f"沒有飛滿一圈（{100 * g['board']['part']:.0f} %）" if g else "沒有飛滿一圈")
         if share(rows, seen) < 0.95:
             why.append(f"有 {100 * (1 - share(rows, seen)):.0f} % 的時間沒看到飛機")
     t = [num(r, "time_s") for r in rows]

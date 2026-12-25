@@ -160,6 +160,27 @@ def fly(opt: Dict[str, Any]) -> Dict[str, float]:
     return m
 
 
+def check_start(speeds: List[str]) -> List[str]:
+    """A drone that still climbs fast when it begins to obey must start at the beginning of the lap, not near its end."""
+    bad, base = [], load_config(None)
+    for fig in ("circle", "square"):
+        for sp in speeds:
+            cfg = build(base, dict(drone=1, view="board", speed=sp))
+            scene = BoardScene(cfg, picture_reference(fig, cfg)[0], [np.zeros((720, 1280, 3), np.uint8)])
+            scene.lock()
+            pc = MissionManager(cfg, scene.ref, 1.0).pc
+            for v in (10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 80.0):
+                pc.t = None
+                for k in range(8):
+                    pc.observe(k / 30.0, (scene.launch_x, -118.0 - v * k / 30.0))
+                pc.begin(7 / 30.0)
+                pc._wake_up(7 / 30.0, 0.0, -50.0, v, False)
+                along = pc.ref.s_at(pc.th)
+                if along > 90.0:
+                    bad.append(f"{fig} {sp}: wakes up with {v:.0f} cm/s and starts {along:.0f} cm along the plan")
+    return bad
+
+
 def show(label: str, f: List[Dict[str, float]]) -> None:
     g = [q for q in f if q["ok"] and "rmse" in q] or [dict(total=np.nan, track=np.nan, rmse=np.nan, emax=np.nan, rmse_all=np.nan, in25=np.nan, in5=np.nan, start=np.nan, gap_err=np.nan, vmax=np.nan, vdown=np.nan, miss=np.nan)]
     c = lambda k: np.array([q[k] for q in g])
@@ -208,6 +229,10 @@ def main() -> None:
             show(label, rs)
             bad += sum(not r["ok"] or r["crash"] > 0 or not r["g_fin"] or r["g_rmse"] > 9.0 for r in rs)
     print(f"elapsed {time.time() - t0:.0f}s")
+    if a.check:
+        wrong = check_start(a.speeds.split(","))
+        print("\n".join(wrong) or "start of the lap: right for every speed of the drone")
+        bad += len(wrong)
     if a.check and bad:
         raise SystemExit(f"{bad} simulated flights fell, did not finish the lap or were too far from the line")
 

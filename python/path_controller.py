@@ -443,6 +443,7 @@ class PredictivePathController:
 
     # The drone answers to the launch command: speed [cm/s] or displacement [cm]. The hover itself drifts up to 9 cm/s.
     WAKE_SPEED, WAKE_MOVE = 10.0, 8.0
+    RUN_UP = 80.0  # [cm] of the plan in which the drone may start with the speed that it has when it begins to obey
     # When the model has moved this far [cm] the drone must have made at least this share of it (correct starts: > 0.45)
     START_CHECKS, START_SHARE = (8.0, 16.0), 0.40
 
@@ -799,8 +800,11 @@ class PredictivePathController:
             est.free.reset(t, 0.0, obs.v, obs.a)
             est.free.cmds.extend(obs.cmds)
         self._plan_entry()
-        speed = np.hypot(self.ref.dr[:, 0], self.ref.dr[:, 1])
-        i = int(np.argmax(speed >= min(float(speed.max()), abs(v_now))))
+        # Start the clock where the plan is as fast as the drone is now. Look at the first piece only: a drone that still climbs
+        # faster than the whole plan was put where the plan is fastest, near the end of the lap (flight 215330 landed after 1/4 lap)
+        speed = np.hypot(self.ref.dr[:, 0], self.ref.dr[:, 1])[self.ref.s <= self.RUN_UP]
+        top = float(speed.max())
+        i = int(np.argmax(speed >= (abs(v_now) if abs(v_now) < top else 0.97 * top)))
         self.th = i * self.ref.DT
         off = (self.ox.p - float(self.ref.r[i, 0]), self.oz.p - float(self.ref.r[i, 1]))
         self.offset = off
