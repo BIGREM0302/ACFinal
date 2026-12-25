@@ -17,6 +17,7 @@ import json
 import math
 import statistics
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -28,7 +29,7 @@ import profiles  # noqa: E402
 from mission_manager import MissionPhase  # noqa: E402
 from signals import duration  # noqa: E402
 
-LOGS = HERE / "logs"
+LOGS, FROZEN = HERE / "logs", HERE / "frozen.yaml"
 HOVER: Dict[str, Any] = yaml.safe_load((HERE / "hover_tests.yaml").read_text(encoding="utf-8"))
 # Laps: experiment of profiles/experiments.yaml, speed
 LAPS = {
@@ -201,7 +202,7 @@ def patch(name: str, tests: Optional[List[int]] = None) -> Any:
     def load_config(*a: Any, **k: Any) -> Dict[str, Any]:
         cfg = load(*a, **k)
         if name != "C1":     # the first round was flown with these settings, the comparison must not mix two versions
-            freeze(cfg, yaml.safe_load((HERE / "frozen.yaml").read_text(encoding="utf-8")))
+            freeze(cfg, yaml.safe_load(FROZEN.read_text(encoding="utf-8")))
         cfg["_meta"]["output_dir"] = str(LOGS / name)
         (LOGS / name).mkdir(parents=True, exist_ok=True)
         return cfg
@@ -249,6 +250,23 @@ def fly_one(name: str, rest: List[str]) -> None:
         write_list()
 
 
+def new_round(config: Path = HERE.parent / "config.yaml") -> Path:
+    """After a change of the system all of A and B has to be flown again. Nothing is deleted: the records move to logs/round_<time>,
+    and the controller settings of now are stored in frozen.yaml, so that later changes cannot mix two versions in one round."""
+    now = datetime.now()
+    old = LOGS / f"round_{now:%Y%m%d_%H%M%S}"
+    old.mkdir(parents=True)
+    for p in [LOGS / n for n in sorted({n for n, _ in PLAN})] + [LOGS / "collected.csv"]:
+        if p.exists():
+            p.rename(old / p.name)
+    (old / FROZEN.name).write_bytes(FROZEN.read_bytes())
+    c = yaml.safe_load(config.read_text(encoding="utf-8"))["controller"]
+    text = yaml.safe_dump({"controller": {k: c[k] for k in ("gap_hold", "predictive")}}, allow_unicode=True, sort_keys=False)
+    FROZEN.write_text(f"# A、B 組這一輪固定使用的控制器設定，{now:%Y-%m-%d %H:%M} 從 config.yaml 存下來。要換新設定：run_report.bat 按 N。\n" + text, encoding="utf-8")
+    _READ.clear()
+    return old
+
+
 # ---------------------------------------------------------------- menu
 def next_one() -> Optional[str]:
     return next((n for n, k in PLAN if sets(n) < k), None)
@@ -279,7 +297,8 @@ def show(menu: Any, choice: Dict[str, Any], nxt: Optional[str], drone: str) -> N
     out += ["-" * 72, "  ★ = 報告一定要有。Enter = 飛下一個" + (f"：{nxt} {title(nxt)}" if nxt else "（全部完成）")]
     if nxt in HOVER:
         out.append("  　　這趟飛 " + piece(nxt, drone)[1])
-    out += ["  也可以直接輸入代號，例如 A1。　1 校正　2 檢查飛機　W 暖機　R 重讀 Wi-Fi　Q 離開", "=" * 72]
+    out += ["  也可以直接輸入代號，例如 A1。　1 校正　2 檢查飛機　W 暖機　R 重讀 Wi-Fi　Q 離開",
+            "  N 開始新的一輪：控制器改過就要按（舊紀錄會搬走保留，不會刪除）", "=" * 72]
     menu.os.system("cls")
     print("\n".join(out))
     if not menu.plugged_in():
@@ -309,6 +328,13 @@ def main_menu() -> None:
         elif k == "r":
             menu.drone_now(choice)
             continue
+        elif k == "n":
+            print("\n  控制器、增益或離板控制改過，前後的數據就不能放在一起比較，要全部重飛。")
+            print("  現在的紀錄會搬到 report_mode\\logs\\round_日期，之後 A、B 組都用「現在」的 config.yaml。")
+            if menu.ask("  確定要開始新的一輪，請輸入 y：") != "y":
+                continue
+            print(f"\n  完成。舊紀錄在 {new_round().relative_to(HERE.parent)}")
+            write_list()
         elif name in HOVER or name in LAPS:
             drone = menu.drone_now(choice)["drone"] or drone     # the Wi-Fi may have changed while the menu was open
             print(f"\n  實驗 {name}：{title(name)}")
