@@ -139,8 +139,8 @@ def hover_flight(job: Tuple[str, str, List[Dict[str, str]]]) -> List[Dict[str, A
         if q["type"] == "dist":
             base.update(disturbance(t, e, q), t=np.round(t, 3).tolist(), e=np.round(e, 2).tolist())
         elif q["type"] == "ramp":
-            base.update(ramp(t, e, q), t=np.round(t, 3).tolist(), y=np.round(up * (pos[sel] - ref[sel].mean()), 2).tolist(),
-                        r=np.round(up * (ref[sel] - ref[sel].mean()), 2).tolist())
+            base.update(ramp(t, e, q), t=np.round(t, 3).tolist(), y=np.round(up * (pos[sel] - np.nanmean(ref[sel])), 2).tolist(),
+                        r=np.round(up * (ref[sel] - np.nanmean(ref[sel])), 2).tolist())
         else:
             late = t > 2.0 * math.pi / q["w"]                 # the first period still contains the transient
             sign = float(f.cfg["drone"]["axis_mapping"]["x_sign" if k == "x" else "z_sign"])
@@ -341,7 +341,9 @@ def sim_lap_changed(job: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------- theory
 def theory(models: Dict[str, AxisModel]) -> Dict[str, Any]:
     w = np.geomspace(0.2, 40.0, 800)
-    out: Dict[str, Any] = {"tests": [], "critical": {}}
+    out: Dict[str, Any] = {"tests": [], "critical": {}, "program": {}}
+    cfg = yaml.safe_load((HERE.parent / "config.yaml").read_text(encoding="utf-8"))
+    gains = {k: cfg["controller"]["predictive"][k] for k in "xz"}
     for name in ("A1", "A2", "A3", "A4", "A5", "A6", "A7"):
         for q in HOVER[name]["tests"]:
             m = models[q["axis"]]
@@ -349,6 +351,10 @@ def theory(models: Dict[str, AxisModel]) -> Dict[str, Any]:
             if not q.get("pred"):
                 g = ct.margins(w, ct.pid_loop(m, q["kp"], q["ki"], q["kd"], w))
                 row.update(PM=g["pm"], GM=g["gm"], wc=g["wc"])
+            if name in STEPS:                                     # step of the identified model with dead zone, limits and whole rc numbers
+                size = float(HOVER[name][f"{q['axis']}_step_cm"])
+                t, y = ct.simulate_step(cfg, models, gains, q["axis"], size, float(HOVER[name][f"{q['axis']}_hold_s"]), test=q)
+                row.update({f"model_{k}": v for k, v in ct.step_specs(t, y, size).items() if k in SPECS})
             kv = m.gain * q["kp"]
             if q.get("type") == "dist":
                 row["steady"] = -q["d"] / kv if not q["ki"] else 0.0
@@ -359,6 +365,9 @@ def theory(models: Dict[str, AxisModel]) -> Dict[str, Any]:
         ku = ct.critical_gain(m)
         p = ct.closed_loop_poles(m, ku, 0.0, 0.0)
         wu = float(max(abs(r.imag) for r in p if abs(r.real) < 0.05 and abs(r) < 25.0))
+        g = ct.margins(*ct.program_loop(cfg, models, gains, k))                                     # controller of the program, with the prediction
+        c = ct.margins(w, ct.pid_loop(m, gains[k]["kp"], gains[k]["ki"], gains[k]["kd"], w))          # the same gains without it
+        out["program"][k] = {**{n: gains[k][n] for n in ("kp", "ki", "kd")}, "PM": g["pm"], "GM": g["gm"], "wc": g["wc"], "delay_ms": g["delay"], "PM_plain": c["pm"], "GM_plain": c["gm"]}
         out["critical"][k] = {"with_delay": ku, "w": wu, "without_delay": 2.0 * m.zeta * m.wn / m.gain}     # Routh: 2 zeta wn > K Kp
     return out
 

@@ -154,9 +154,8 @@ def _runs(m: np.ndarray, t: np.ndarray, join_s: float = 0.15) -> List[Tuple[int,
     return out
 
 
-def race_flight(run: Path) -> Optional[Dict[str, Any]]:
-    """Clock and penalties of a stored flight of the third course. The clock starts with the space bar."""
-    s = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+def race_track(run: Path) -> Dict[str, Any]:
+    """Course and path of a stored flight of the third course in cm on the board: right, up. `real` = projected onto the board."""
     cfg = yaml.load((run / "config.yaml").read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     cal, g, v = cfg["alignment"]["calibration"], cfg["geometry"], cfg["survey"]
     d = _table(run / "data.csv", ["race_s", "u", "v", "span"])
@@ -181,16 +180,24 @@ def race_flight(run: Path) -> Optional[Dict[str, Any]]:
     B, C = np.array([bx, g["B_height"]]), np.array([cx, g["C_height"]])
     top = g["B_height"] - 10.0 - g["B_bottom_to_obstacle_top"]
     lo, hi = np.array([v["obstacle_left_x"], top - g["obstacle_height"]]), np.array([v["obstacle_left_x"] + g["obstacle_width"], top])
+    return {"t": d["race_s"], "real": real, "seen": seen, "red": red, "B": B, "C": C, "black": (lo, hi), "start": g["A_lower_edge"]}
+
+
+def race_flight(run: Path) -> Optional[Dict[str, Any]]:
+    """Clock and penalties of a stored flight of the third course. The clock starts with the space bar."""
+    s = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+    c = race_track(run)
+    red, B, C, (lo, hi) = c["red"], c["B"], c["C"], c["black"]
 
     def one(p: np.ndarray) -> Optional[Dict[str, Any]]:
-        ok = np.isfinite(p).all(1) & np.isfinite(d["race_s"]) & (d["race_s"] > 0)
-        t, p = d["race_s"][ok], p[ok]
+        ok = np.isfinite(p).all(1) & np.isfinite(c["t"]) & (c["t"] > 0)
+        t, p = c["t"][ok], p[ok]
         if len(t) < 30:
             return None
         e = _open_line(red, p)
         in_b = np.abs(p - B).max(1) <= 10.0
         inside = (e <= RED_HALF) | in_b
-        first = np.flatnonzero(inside & (p[:, 1] > g["A_lower_edge"]))
+        first = np.flatnonzero(inside & (p[:, 1] > c["start"]))
         if not len(first):
             return None
         i0 = int(first[0])
@@ -212,7 +219,7 @@ def race_flight(run: Path) -> Optional[Dict[str, Any]]:
         res["score"] = None if res["c_s"] is None else race_seconds(res["c_s"], res["left_red"], res["black"], res["platform"])
         return res
 
-    r2 = {"board": one(real), "camera": one(seen)}
+    r2 = {"board": one(c["real"]), "camera": one(c["seen"])}
     if r2["board"] is None or r2["camera"] is None:
         return None
     tag = str(s.get("session_id", ""))
