@@ -23,16 +23,19 @@ VIEW_TEXT = {"board": "開（投影到板子，飛機看起來在白線外側）
 TASKS = {"1": "circle", "2": "square", "3": "laser", "4": "other"}
 TASK_TEXT = {"circle": "圓形", "square": "方形", "laser": "第三關（綠光筆）", "other": "其他形狀"}
 STEPS = {"1": "校正", "2": "檢查飛機", "4": "實飛"}
-# Third course: all versions but L69 fly exactly as on 2026-12-25, their speed is part of the version
-VERSIONS = {"mine": "自訂", "next": "L69 待試飛", "new": "L68", "evening": "L67", "previous": "L66", "backup": "L65", "official": "L63"}
+# Third course: all versions but L69/L70/L71 fly exactly as on 2026-12-25, their speed is part of the version
+VERSIONS = {"mine": "自訂", "auto71": "L71 待試飛", "auto": "L70", "next": "L69 待試飛", "new": "L68", "evening": "L67", "previous": "L66", "backup": "L65", "official": "L63"}
 VERSION_TEXT = {"mine": "自己調的版本：改 profiles/my_laser.yaml，其他版本不受影響",
+                "auto71": "L70 拿掉圓弧 4 cm 下壓（修圓弧內切出界），待試飛",
+                "auto": "L69（安全／快速／極速）＋自動反推相機／平台位置＋主動摸前緣降落（已實飛保留）",
                 "next": "依評分規則優化的新版，只在模擬飛過。快速、極速會直接飛過 B 不停",
                 "new": "12/25 最後一版：經過 C 時最準，但計分的 8 趟有 6 趟在開窗時飛，成績起伏大",
                 "evening": "★ 12/25 成績最好：11 趟全部飛到 C，9 趟停上平台。先用它重現",
                 "previous": "12/25 傍晚的版本：一號機 10 趟都停上平台，但經過 C 時偏右，可能不算進 C",
                 "backup": "同學的備用版", "official": "同學的正式版"}
 LAPS = {k: str(profiles.read(profiles.FOLDER / "lap_versions.yaml")[k]["label"]) for k in profiles.LAPS}     # circle, square and other figures
-PACES = {"safe": "安全", "fast": "快速", "ultra": "極速"}     # only L69
+PACES = {"safe": "安全", "fast": "快速", "ultra": "極速"}     # L69 / L70 / L71
+PACED_LASERS = ("next", "auto", "auto71")
 VIEW_SHORT = {"board": "開（投影到板子）", "middle": "折衷（待試飛）", "camera": "關（看攝影機畫面）"}
 LAUNCH_CM = {("circle", "board"): 58, ("circle", "middle"): 52, ("circle", "camera"): 46,
              ("square", "board"): 75, ("square", "middle"): 69, ("square", "camera"): 64}
@@ -112,7 +115,7 @@ def launch_text(choice: Dict[str, Any]) -> str:
 
 # ---------------------------------------------------------------- expected and flown scores
 def laser_role(choice: Dict[str, Any]) -> str:
-    return f"next_{choice['pace']}" if choice["laser"] == "next" else choice["laser"]
+    return f"{choice['laser']}_{choice['pace']}" if choice["laser"] in PACED_LASERS else choice["laser"]
 
 
 def view_now(choice: Dict[str, Any]) -> str:
@@ -136,7 +139,7 @@ def expected_text(choice: Dict[str, Any], drone: str) -> str:
             text = "　".join(f"{label('drone', k)} {v['score'][0]:.1f}～{v['score'][1]:.1f} 秒" for k, v in e.items())
         if view_now(choice) == "camera":
             text = "評分修正「關」在這一關還沒實飛，先用模擬看過路線"
-        setting = {"mine": "MY"}.get(choice["laser"], VERSIONS[choice["laser"]][:3]) + ({"safe": "S", "fast": "F", "ultra": "U"}[choice["pace"]] if choice["laser"] == "next" else "")
+        setting = {"mine": "MY"}.get(choice["laser"], VERSIONS[choice["laser"]][:3]) + ({"safe": "S", "fast": "F", "ultra": "U"}[choice["pace"]] if choice["laser"] in PACED_LASERS else "")
     else:
         e = d["laps"].get(choice["task"], {}).get(choice["speed"], {})
         q, (a, b) = e.get(drone), d["views"][choice["view"]]
@@ -206,7 +209,8 @@ def calibrate_laser() -> bool:
     if k != "2":
         print("""
   【1／2 白板】關掉綠光，飛機移開，平台留著。
-  依序用滑鼠點白板的 左上 → 右上 → 右下 → 左下，再按空白鍵存檔。（R 重點、Q 放棄）""")
+  程式會自動辨識紅線、藍塊 B/C、黑塊與鏡頭位置；確認框線貼合後按空白鍵存檔。
+  辨識失敗或想改用手動：按 M 切回手動點四角（左上→右上→右下→左下），A 切回自動。（R 重試、Q 放棄）""")
         if not changed(align, lambda: run_classmate("laser/flight.py", "ALIGN")):
             print("\n  白板沒有存檔，校正未完成。")
             return False
@@ -224,7 +228,7 @@ def run_laser(choice: Dict[str, Any], mode: str, drone: str) -> None:
 
 
 def laser_help(choice: Dict[str, Any]) -> str:
-    early = choice["laser"] == "next" and choice["pace"] != "safe" or choice["laser"] == "mine"
+    early = choice["laser"] in PACED_LASERS and choice["pace"] != "safe" or choice["laser"] == "mine"
     return f"""  畫面出現後，點一下影像視窗：
     按 B 學背景 → 看到 H LOCK 和 PAD OK → 人離開畫面 → 按「一次」空白鍵。
   綠光筆看畫面提示：
@@ -258,7 +262,7 @@ def fly(choice: Dict[str, Any], *extra: str) -> str:
         return ""
     print(f"\n  {TASK_TEXT[choice['task']]}｜{d['text']}")
     if choice["task"] == "laser":
-        pace = f"（{PACES[choice['pace']]}）" if choice["laser"] == "next" else ""
+        pace = f"（{PACES[choice['pace']]}）" if choice["laser"] in PACED_LASERS else ""
         print(f"""  控制器：{VERSIONS[choice['laser']]}{pace}｜評分修正：{VIEW_SHORT[view_now(choice)]}
   把飛機放到起飛點：{launch_text(choice)}（畫面上的黃色十字）。綠光先關掉。
 {laser_help(choice)}
@@ -391,8 +395,8 @@ def settings(choice: Dict[str, Any]) -> List[Tuple[str, str]]:
         two = {k: VIEW_SHORT[k] for k in ("board", "camera")}
         return [("C  控制器", options(VERSIONS, choice["laser"])),
                 ("", VERSION_TEXT[choice["laser"]]),
-                ("S  速度", options(PACES, choice["pace"]) if choice["laser"] == "next" else
-                 "由 profiles/my_laser.yaml 決定" if choice["laser"] == "mine" else "固定，和 12/25 實飛一樣（L69 才能換）"),
+                ("S  速度", options(PACES, choice["pace"]) if choice["laser"] in PACED_LASERS else
+                 "由 profiles/my_laser.yaml 決定" if choice["laser"] == "mine" else "固定，和 12/25 實飛一樣（L69～L71 才能換）"),
                 ("V  評分修正", options(two, view_now(choice)))]
     return [("C  控制器", options(LAPS, choice["lap"])),
             ("", str(profiles.read(profiles.FOLDER / "lap_versions.yaml")[choice["lap"]]["note"])),
@@ -487,12 +491,12 @@ def main() -> None:
             choice["lap"] = profiles.LAPS[(profiles.LAPS.index(choice["lap"]) + 1) % len(profiles.LAPS)]
             news, fresh = f"已改成：控制器 {LAPS[choice['lap']]}。起飛點：{launch_text(choice)}", False
         elif k == "s" and choice["task"] == "laser":
-            if choice["laser"] == "next":
+            if choice["laser"] in PACED_LASERS:
                 names = list(PACES)
                 choice["pace"] = names[(names.index(choice["pace"]) + 1) % len(names)]
                 news = f"已改成：速度「{PACES[choice['pace']]}」"
             else:
-                news = f"「{VERSIONS[choice['laser']]}」的速度是固定的。要換速度，先按 C 選 L69"
+                news = f"「{VERSIONS[choice['laser']]}」的速度是固定的。要換速度，先按 C 選 L69、L70 或 L71"
             fresh = False
         elif k == "s":
             choice["speed"] = profiles.SPEEDS[(profiles.SPEEDS.index(choice["speed"]) + 1) % len(profiles.SPEEDS)]

@@ -43,5 +43,11 @@ laser:                             # 計分秒數，越小越好。done = 飛到
   next_safe: {sim: 13.2}
   next_fast: {sim: 11.8}
   next_ultra: {sim: 10.5}
+  auto_safe: {sim: 13.1}
+  auto_fast: {sim: 11.1}
+  auto_ultra: {sim: 10.0}
+  auto71_safe: {sim: 13.0}
+  auto71_fast: {sim: 11.0}
+  auto71_ultra: {sim: 9.8}
   mine: {}
 laser_sim_reference: 14.4          # L68 在同一個模擬裡的秒數

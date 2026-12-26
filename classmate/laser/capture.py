@@ -39,10 +39,14 @@ def geometry(cfg, points, w, h):
     pad = .30 * float(np.ptp(p[:, 0]))
     x0 = max(0, 2 * floor((float(p[:,0].min()) - pad) / 2))
     x1 = min(w, 2 * ceil((float(p[:,0].max()) + pad) / 2))
+    from auto_align import pose_from_matrix
+    pose = pose_from_matrix(M, w, h)
+    pose["source"] = "manual_homography"
     return dict(roi=[x0, 0, x1-x0, h], board_pixels=p.tolist(),
                 board_cm_to_full_px=M.tolist(), plane_outline_px=corners.tolist(),
                 top_margin_px=round(float(corners[:2,1].min())),
-                floor_margin_px=round(float(h-1-corners[2:,1].max())))
+                floor_margin_px=round(float(h-1-corners[2:,1].max())),
+                camera_pose=pose)
 
 
 def display(frame, points, info, title, detail, color=(166,245,190)):
@@ -78,11 +82,32 @@ def display(frame, points, info, title, detail, color=(166,245,190)):
     return key
 
 
+def _show_frame(view, title, detail, color=(166,245,190)):
+    height = view.shape[0]
+    view = cv2.copyMakeBorder(view,0,76,0,0,cv2.BORDER_CONSTANT,value=(32,25,16))
+    for text, dy, ink, font in [(title,29,color,.66),(detail,60,(230,230,230),.52)]:
+        cv2.putText(view,text,(13,height+dy),0,font,ink,1,cv2.LINE_AA)
+    cv2.imshow(WIN,view)
+    key = cv2.waitKey(1) & 255
+    try:
+        visible = cv2.getWindowProperty(WIN,cv2.WND_PROP_VISIBLE)
+    except cv2.error:
+        return 27
+    if visible < 1:
+        return 27
+    return key
+
+
 def select(cap, cfg):
+    from auto_align import board_model, detect_board, draw_overlay
     points = []
+    mode = "auto"
+    model = board_model(cfg)
+    last_res = None
+    last_detect_t = -1.0
     w, h = cfg["camera"]["width"], cfg["camera"]["height"]
     def click(event,x,y,flags,param):
-        if event == cv2.EVENT_LBUTTONDOWN and 0<=x<960 and 0<=y<round(h*960/w) and len(points)<4:
+        if mode=="manual" and event == cv2.EVENT_LBUTTONDOWN and 0<=x<960 and 0<=y<round(h*960/w) and len(points)<4:
             points.append([round(x*w/960),round(y*h/round(h*960/w))])
     cv2.namedWindow(WIN,cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(WIN,click)
@@ -94,28 +119,71 @@ def select(cap, cfg):
         h,w = frame.shape[:2]
         now = time.perf_counter()
         fps = rate.observe(now,now)
+        hz = f"{fps:.1f}" if fps is not None else "..."
+        fmt = cfg["readback"].get("fourcc") or "?"
+        if mode == "auto":
+            if last_res is None or now - last_detect_t >= 0.35:
+                last_res = detect_board(frame, cfg)
+                last_detect_t = now
+            width = 960
+            height = round(h*width/w)
+            view = cv2.resize(frame, (width,height), interpolation=cv2.INTER_AREA)
+            draw_overlay(view, last_res, model, width/w, height/h)
+            if last_res.ok and last_res.camera_pose:
+                p = last_res.camera_pose
+                color = (166,245,190)
+                title = (f"AUTO OK  dist {p['camera_board']:.0f}cm  h {p['camera_height']:.0f}cm  "
+                         f"x {p['camera_right']:+.0f}cm  err {last_res.rmse_px:.1f}px  |  SPACE accept")
+            else:
+                color = (70,160,255)
+                title = f"AUTO: {last_res.reason}  |  Press M for manual 4-corners"
+            detail = (f"Cam #{cfg['camera']['index']} {w}x{h} {fmt} {hz}fps  "
+                      f"R retry  M manual  0-9 cam  Q exit")
+            key = _show_frame(view, title, detail, color)
+            if key in (27,ord("q"),ord("Q")):
+                return None
+            if ord("0")<=key<=ord("9"):
+                return key-ord("0")
+            if key in (ord("m"),ord("M")):
+                mode = "manual"
+                points.clear()
+                continue
+            if key in (ord("r"),ord("R")):
+                last_res = None
+                last_detect_t = -1.0
+                continue
+            if key==32 and last_res is not None and last_res.ok and last_res.info is not None:
+                cv2.setMouseCallback(WIN,lambda *args: None)
+                cfg["observed_size"] = [w, h]
+                return last_res.info
+            continue
+
         info = None
         color = (166,245,190)
         if len(points)==4:
             try:
                 info = geometry(cfg,points,w,h)
-                title = (f"SPACE save alignment   |   B top {info['top_margin_px']} px   Floor {info['floor_margin_px']} px")
+                p = info["camera_pose"]
+                title = (f"SPACE save | dist {p['camera_board']:.0f} h {p['camera_height']:.0f} "
+                         f"B {info['top_margin_px']} F {info['floor_margin_px']}")
                 if info["top_margin_px"] < 24 or info["floor_margin_px"] < 16:
                     color = (70,160,255)
-                    title += "  |  Check margins"
+                    title += " | Margins!"
             except ValueError as exc:
                 title = str(exc)
         else:
-            title = f"Click WHITE BOARD  {len(points)+1}/4   {CORNER[len(points)]}"
-        hz = f"{fps:.1f}" if fps is not None else "..."
-        fmt = cfg["readback"].get("fourcc") or "?"
-        extra = "Corners ~26 / 19"
-        detail = f"Camera #{cfg['camera']['index']}  {w}x{h}  {fmt}  {hz} fps    R reset    {extra}    0-9 camera    Q exit"
+            title = f"MANUAL Click WHITE BOARD  {len(points)+1}/4   {CORNER[len(points)]}"
+        detail = f"Cam #{cfg['camera']['index']} {w}x{h} {fmt} {hz}fps  R reset  A auto  0-9 cam  Q exit"
         key = display(frame,points,info,title,detail,color)
         if key in (27,ord("q"),ord("Q")):
             return None
         if ord("0")<=key<=ord("9"):
             return key-ord("0")
+        if key in (ord("a"),ord("A")):
+            mode = "auto"
+            last_res = None
+            last_detect_t = -1.0
+            continue
         if key in (ord("r"),ord("R")):
             points.clear()
         if key==32 and info:

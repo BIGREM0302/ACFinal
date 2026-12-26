@@ -74,7 +74,7 @@ def align():
             idx=int(ids[0])
     except cv.error:
         pass
-    print("Laser OFF. Click board TL, TR, BR, BL. Corner margins near 26 / 19 px. R resets.")
+    print("Laser OFF. Auto-detecting board (red/blue/black). SPACE accepts, M switches to manual 4-corner click.")
     while True:
         cfg["camera"]["index"]=idx
         cap=open_camera_capture(idx,cfg,preflight=True,allow_fail=True)
@@ -411,10 +411,44 @@ def run(mode,profile,session,view="board"):
         if prepared is None:
             return
         c,aligned=prepared
+        auto_pose=None
+        auto_pad=None
+        if PROFILES[code].auto_camera_pose:
+            from auto_align import pose_from_matrix
+            a_cal=aligned["calibration"]
+            pose=dict(a_cal.get("camera_pose") or pose_from_matrix(
+                np.array(a_cal["board_cm_to_full_px"],float),cal["size"][0],cal["size"][1]))
+            if (200.<=pose["camera_board"]<=800. and 30.<=pose["camera_height"]<=220.
+                    and abs(pose["camera_right"])<=120.):
+                c.apply_camera_pose(pose,cfg,bg)
+                auto_pose=pose
+                cfg["geometry"].update(camera_right=pose["camera_right"],
+                                       camera_height=pose["camera_height"],
+                                       camera_board=pose["camera_board"])
+                if c.pad_ref is None and c.refined_marker is not None:
+                    pad_survey.attach(cfg,cal,c,bg,aligned=aligned)
+                print(f"L70 auto camera pose: dist={pose['camera_board']:.1f}cm  "
+                      f"h={pose['camera_height']:.1f}cm  x={pose['camera_right']:+.1f}cm  "
+                      f"({pose.get('source','homography')})")
+                if c.refined_marker is not None:
+                    m_pad=c.refined_marker
+                    from_board=c.board_cm-m_pad.depth_cm
+                    auto_pad=dict(right_cm=round(m_pad.right_cm,2),
+                                  depth_cm=round(m_pad.depth_cm,2),
+                                  from_board_cm=round(from_board,2),
+                                  votes=m_pad.votes)
+                    print(f"L70 auto pad: x={m_pad.right_cm:+.1f}cm  from_board={from_board:.1f}cm  "
+                          f"(depth={m_pad.depth_cm:.1f}cm, votes={m_pad.votes})")
+            else:
+                print(f"L70 auto pose out of range {pose}; keeping geometry defaults.")
         if view=="camera":
             c.use_camera_view()
         cfg.update(alignment=aligned,original_alignment=cal,board_lock=c.board_lock,
                    marker_check=c.marker_check)
+        if auto_pose is not None:
+            cfg["auto_camera_pose"]=auto_pose
+        if auto_pad is not None:
+            cfg["auto_pad_pose"]=auto_pad
         save_yaml(folder/"config.yaml",cfg)
         print("Board registration:",c.board_lock,"H:",c.marker_check)
         print(f"B top {c.margin:.1f} px   floor {c.floor_margin:.1f} px")
@@ -436,7 +470,8 @@ def run(mode,profile,session,view="board"):
             raise RuntimeError(f"Preflight battery {bat}%")
         rec=Recorder(folder,bg)
         out=dict(mode=mode,role=profile,code=code,pace=PROFILES[code].pace,view=view,session_id=session,reason="preflight",
-                 board_lock=getattr(c,"board_lock",None),marker_check=c.marker_check)
+                 board_lock=getattr(c,"board_lock",None),marker_check=c.marker_check,
+                 auto_camera_pose=auto_pose,auto_pad_pose=auto_pad)
         if live:
             out["body_candidate_in_background"]=c.launch_center(bg) is not None
         if not rec.raw.writer.isOpened() or not rec.hud.writer.isOpened():

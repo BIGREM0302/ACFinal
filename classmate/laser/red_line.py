@@ -38,7 +38,7 @@ def read(name):
 
 
 class RedLine:
-    def __init__(self, c, two, speeds):
+    def __init__(self, c, two, speeds, crown_cm=CROWN_CM):
         lib = lap_controller()
         p = dict(read("config.yaml")["controller"]["predictive"])
         mx, mz = (lib.AxisModel(*MODEL[bool(two)][k]) for k in "xz")
@@ -49,7 +49,8 @@ class RedLine:
         self.limits = p["rc_limits"]
         line = c.red[1:].copy()
         # The drone arrives above B: it still climbs when the arc ends, and more so when it answers slowly. Aim lower there
-        line[:, 1] += CROWN_CM * np.clip(1. - (line[:, 1] - c.B[1]) / 40., 0., 1.)
+        if crown_cm:
+            line[:, 1] += crown_cm * np.clip(1. - (line[:, 1] - c.B[1]) / 40., 0., 1.)
         self.pc = lib.PredictivePathController(line, False, mx, mz, p)
         self.pc.geo.y_mid = -135.                    # the gain of the roll was measured around this height
         ends = np.r_[0., np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]

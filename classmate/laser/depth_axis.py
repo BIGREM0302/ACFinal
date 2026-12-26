@@ -152,6 +152,8 @@ class DepthAxis:
 
     def update(self, r, t, dt, span, mix):
         d, log = r.depth, r.pad.log
+        # For L70 with auto-detected platform depth, y=0 is the real platform while y=nominal_y is 65 cm from the board.
+        nominal_y = (r.c.nominal - self.depth) if r.tune.auto_camera_pose else 0.
         if not self.ready:
             if not d.depth_ref_w_px:
                 # Same initial reference acquisition as the legacy profiles.
@@ -161,7 +163,7 @@ class DepthAxis:
                     return
             self.launch = r.ascent_width = d.depth_ref_w_px
             # The launch width is uncertain by 2 px (15 cm). The launch place, 72 cm from the board, is known better.
-            self.y = self.LAUNCH if self.absolute else self.product / self.launch - self.depth
+            self.y = (nominal_y + self.LAUNCH) if self.absolute else self.product / self.launch - self.depth
             self.ready = True
         elapsed = dt if self.last is None else max(.0, t - self.last)
         self.last = t
@@ -178,9 +180,20 @@ class DepthAxis:
         d.depth_ref_w_px = self.launch + mix * (self.scale - self.launch)
         target = self.product / d.depth_ref_w_px - self.depth
         if self.absolute:
-            # Stay at the distance of the launch place on the first bars, they push the drone to the board
+            # Stay at the distance of the launch place on the first bars, they push the drone to the board.
+            # When the platform is not at 65 cm (L70), stay at 65 cm on the red course and glide smoothly to the pad in GUIDE.
             d.depth_ref_w_px = self.scale
-            target = self.LAUNCH * (1. - mix)
+            if r.tune.auto_camera_pose and abs(nominal_y) > 0.1:
+                if r.phase == "ALIGN":
+                    plane_offset = 0.
+                elif r.phase == "GUIDE":
+                    h_now = -r.pos[1] if r.pos is not None else 200.
+                    plane_offset = nominal_y * ramp((h_now - 90.) / 120.)
+                else:
+                    plane_offset = nominal_y
+            else:
+                plane_offset = 0.
+            target = plane_offset + self.LAUNCH * (1. - mix)
         valid = span is not None and isfinite(span) and span > 0 and r.last_valid
         d.depth_valid = valid
         if valid:

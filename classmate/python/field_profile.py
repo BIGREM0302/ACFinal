@@ -6,6 +6,8 @@ PROFILES = {"official": "R10", "backup": "R8"}
 SQUARE_PROFILES = {"official": "S16", "backup": "S18"}
 LASER_PROFILES = {"official": "L63", "backup": "L65", "new": "L68", "evening": "L67", "previous": "L66",
                   "next_safe": "L69S", "next_fast": "L69F", "next_ultra": "L69U",      # L69 in three paces
+                  "auto_safe": "L70S", "auto_fast": "L70F", "auto_ultra": "L70U",      # L70 = L69 + auto camera pose + front-edge probe
+                  "auto71_safe": "L71S", "auto71_fast": "L71F", "auto71_ultra": "L71U",# L71 = L70 without 4 cm arc depression
                   "mine": "MY"}                                                       # profiles/my_laser.yaml
 ROLES = {"circle": PROFILES, "square": SQUARE_PROFILES}
 CONFIGS = {"circle": "config.yaml", "square": "square.yaml"}

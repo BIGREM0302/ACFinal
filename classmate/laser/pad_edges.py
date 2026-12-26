@@ -41,7 +41,7 @@ class PadEdges:
                 self.packet = stamp
                 h = -race.pos[1]
                 # The height in the picture depends on the distance: correct it for the present estimate
-                self.ground.append(log.pad_surface_cm - (110. - h) * axis.y / race.c.board_cm)
+                self.ground.append(log.pad_surface_cm - (-race.c.foot[1] - h) * axis.y / race.c.board_cm)
                 if len(self.ground) == 3:
                     self.see(t, median(self.ground))
         else:
@@ -115,7 +115,7 @@ class PadBelief(PadEdges):
             if log.pad_surface_cm is not None and (self.packet is None or stamp - self.packet > .05):
                 self.packet = stamp
                 h = -race.pos[1]
-                self.ground.append(log.pad_surface_cm - (110. - h) * axis.y / race.c.board_cm)
+                self.ground.append(log.pad_surface_cm - (-race.c.foot[1] - h) * axis.y / race.c.board_cm)
                 if len(self.ground) == 3:
                     self.see(t, median(self.ground))
         else:
@@ -146,3 +146,111 @@ class PadBelief(PadEdges):
         best = self.grid[int(np.argmax(self.p))]
         part = np.abs(self.grid - best) <= 8.
         self.centre = float((self.p * self.grid)[part].sum() / self.p[part].sum())
+
+
+class FrontEdgeBelief(PadBelief):
+    """L70: actively touch the near-camera edge of the platform with ToF, then move +HALF back to centre.
+
+    Immune to camera/depth-scale bias: only the 14.5 cm relative move back from the touched edge matters.
+    """
+    PROBE_SPEED = 20.0        # target sweep rate; with -1.4*err P-gain and deadzone this yields ~12-14 cm/s actual speed
+    PROBE_LEAD = 18.0         # enough error to overcome Tello pitch deadzone cleanly without slamming
+    MAX_PROBE_S = 6.5         # hard cap so total ALIGN + LAND stays well inside the 20 s rule
+    MIN_Y = -42.0             # covers up to -15 cm bias + 15 cm half-pad + overshoot
+    MAX_Y = 26.0              # never push further than 26 cm toward the board while probing
+
+    def __init__(self, deck_half, offset, slide, sigma=5.):
+        super().__init__(deck_half, offset, slide, sigma)
+        self.probing = True
+        self.edge_locked = False
+        self.edge_y = None
+        self.probe_s = 0.
+        self.probe_aim = None
+        self.probe_dir = 0    # -1 = pulling back to camera, +1 = creeping forward to find front edge
+
+    def update(self, race, t, dt):
+        log, axis = race.pad.log, race.axis
+        near = (race.phase in ("GUIDE", "ALIGN") and race.last_valid and race.pos is not None and axis.ready
+                and -race.pos[1] < 120. and abs(race.pos[0] - race.D[0]) < 11.)
+        prev_over = self.over
+        if near:
+            self.way.append((t, axis.y))
+            stamp = log.range_s if log.range_s is not None else t
+            if log.pad_surface_cm is not None and (self.packet is None or stamp - self.packet > .05):
+                self.packet = stamp
+                h = -race.pos[1]
+                self.ground.append(log.pad_surface_cm - (-race.c.foot[1] - h) * axis.y / race.c.board_cm)
+                if len(self.ground) == 3:
+                    self.see(t, median(self.ground))
+        else:
+            self.ground.clear()
+            self.way.clear()
+            self.over = None
+        self.over_s = self.over_s + min(.1, dt) if near and self.over else 0.
+        held = held_load(log.axis_bias or 0., axis.velocity) if race.phase == "ALIGN" else 0.
+        dt_c = min(.1, dt)
+
+        # Active near-camera edge probe inside ALIGN (only while horizontally near the pad)
+        if race.phase == "ALIGN" and self.probing:
+            if self.over is not None:
+                self.probe_s += dt_c
+            # Identify front vs back edge using ACTUAL motion over the previous ~0.5 s (never commanded direction alone!)
+            crossed = (prev_over is not None and self.over is not None and prev_over != self.over)
+            if crossed and self.way:
+                y_edge = min(self.way, key=lambda q: abs(q[0] - t + 0.40))[1]
+                y_before = min(self.way, key=lambda q: abs(q[0] - t + 0.90))[1]
+                moved = self.way[-1][1] - y_before
+                if abs(moved) > 1.5:
+                    # True -> False while moving -Y (toward camera), OR False -> True while moving +Y (toward board): FRONT edge
+                    # True -> False while moving +Y (toward board),  OR False -> True while moving -Y (toward camera): BACK edge
+                    moving_to_board = moved > 0.
+                    is_back_edge = (moving_to_board == (prev_over is True))
+                    offset = -13.0 if is_back_edge else (13.0 if prev_over is True else 12.5)
+                    self.edge_y = float(y_edge)
+                    self.centre = float(clip(y_edge + offset, 30.))
+                    self.p = np.exp(-.5 * ((self.grid - self.centre) / 3.0) ** 2)
+                    self.p /= self.p.sum()
+                    self.probing = False
+                    self.edge_locked = True
+                    # Start the return ramp from current position instead of leaping from deep probe_aim
+                    self.aim = float(np.clip(self.aim, axis.y - 6., axis.y + 6.))
+            if self.probing and self.probe_s >= self.MAX_PROBE_S:
+                self.probing = False
+            if self.probing:
+                if self.probe_aim is None:
+                    self.probe_aim = float(min(self.aim, axis.y))
+                if near and self.over is not None:
+                    if self.over:
+                        # Above platform: pull back steadily toward the camera until ToF drops to floor
+                        self.probe_dir = -1
+                    else:
+                        # Over floor: if far on board side, pull back to find pad first; else creep forward to front edge
+                        if self.probe_dir == 0:
+                            self.probe_dir = -1 if axis.y > 4. else 1
+                        elif self.probe_dir < 0 and self.probe_aim <= self.MIN_Y + 1.:
+                            self.probe_dir = 1
+                    self.probe_aim = float(np.clip(self.probe_aim + self.probe_dir * self.PROBE_SPEED * dt_c,
+                                                   self.MIN_Y, self.MAX_Y))
+                    # Keep aim within a clean lead of current position so speed stays steady (~12-14 cm/s)
+                    self.probe_aim = float(np.clip(self.probe_aim, axis.y - self.PROBE_LEAD, axis.y + self.PROBE_LEAD))
+                self.wanted = self.probe_aim
+                self.aim += clip(self.wanted - self.aim, 40. * dt_c)
+                return self.aim
+
+        inside = race.phase in ("GUIDE", "ALIGN")
+        self.wanted = (self.centre - self.slide if inside else 0.) - clip(.4 * held, 6.)
+        # Gentle return speed once the edge is locked so the drone does not overshoot +15 cm past centre
+        step = (16. if self.edge_locked else 30.) * dt_c
+        self.aim += clip(self.wanted - self.aim, step)
+        if self.edge_locked:
+            self.aim = float(np.clip(self.aim, axis.y - 12., axis.y + 12.))
+        return self.aim
+
+    def see(self, t, ground):
+        if self.edge_locked:
+            # Keep the directly touched front-edge centre anchored; only update on/off state for dwell/safety
+            now = True if ground >= self.ON else False if ground <= self.OFF else self.over
+            if now is not None:
+                self.over = now
+            return
+        super().see(t, ground)
