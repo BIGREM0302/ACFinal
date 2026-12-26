@@ -161,7 +161,7 @@ def last_result(since: datetime) -> str:
     new = [q for q in score.flights()[-3:] if q.name[:15] >= f"{since:%Y%m%d_%H%M%S}"]
     r = score.flight(new[-1]) if new else None
     if r is None:
-        return ""
+        return score.NO_LAP if new else "沒有新的飛行紀錄（沒有起飛，或程式中途關閉）"
     score.remember(r)
     return score.text(r)
 
@@ -258,6 +258,7 @@ def fly(choice: Dict[str, Any], *extra: str) -> str:
   1. 先讓人和飛機離開畫面，再按 Enter（程式會自動校正，約 3 秒）。
   2. 看到畫面後放飛機：{launch_text(choice)}（畫面上的紫色圈）。
   3. 人退開，點一下影像視窗，按「一次」空白鍵。之後不要碰鍵盤，會自動降落。
+  4. 降落後畫面會停住並顯示成績，看完按 G 回選單。
      只有危險時才按：L = 降落、E = 立刻斷電。""")
     if ask("\n  準備好按 Enter（輸入 q 取消）：") == "q":
         return ""
@@ -268,7 +269,7 @@ def fly(choice: Dict[str, Any], *extra: str) -> str:
         run("python/main.py", *flight_args(choice, "--live", "--video", "camera", "--auto-calibrate", *extra))
     result = last_result(begin)
     if result:
-        print(f"\n  ★ 這趟估計：{result}")
+        print(f"\n{'=' * 72}\n  ★ 這趟估計：{result}\n{'=' * 72}")
     return result
 
 
@@ -514,7 +515,7 @@ def main() -> None:
         elif k == "m":
             run("python/fit_tello_model.py", "--profiles")
         elif k == "p":
-            run("python/score.py", "-n", "15")
+            run("python/score.py", "--table", "-n", "15")
         elif k == "t":
             run_classmate("python/field_session.py")
         elif k == "o":

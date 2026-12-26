@@ -60,6 +60,7 @@
 | `python/mission_manager.py` | 飛行階段、離板距離 PI 控制、防墜保護 |
 | `python/board_geometry.py`、`scene.py` | 相機模型、把飛機投影到板子、離板距離估計 |
 | `python/score.py` | 照助教規則估計成績 |
+| `python/result_screen.py` | 圓形、方形降落後的成績畫面（按 `G` 關閉） |
 | `python/flight_report.py`、`control_theory.py` | 每趟的報告圖：時域規格、波德圖、根軌跡 |
 | `classmate/laser/race.py` | 第三關的流程和所有版本的參數（`PROFILES`） |
 | `classmate/laser/red_line.py` | L69 的紅色路段：借用圓形、方形的控制器 |

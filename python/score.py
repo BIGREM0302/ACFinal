@@ -32,6 +32,7 @@ OWN = ROOT / "logs" / "scores.csv"
 FOCAL_PX, DRONE_CM = 968.0, 17.85   # camera and width of the Tello with guards, measured with the side videos of 2026-12-25
 RED_HALF = 10.0            # the red track is 20 cm wide
 LANDING_S = 20.0
+NO_LAP = "這趟沒有可以計分的一圈（中止、步階或弦波實驗，或沒碰到紅線）"
 
 
 def lap_grade(rmse_cm: float, time_s: float, finished: bool = True, part: float = 1.0) -> Dict[str, float]:
@@ -121,7 +122,8 @@ def lap_flight(run: Path) -> Optional[Dict[str, Any]]:
         return None
     d = _table(run / "data.csv", ["time_s", "x_board_cm", "y_board_cm", "x_camera_cm", "y_camera_cm"])
     r = {v: score_lap(d["time_s"], d[f"x_{v}_cm"], d[f"y_{v}_cm"], np.array(line, float)) for v in ("board", "camera")}
-    if r["board"] is None or r["camera"] is None:
+    view = "camera" if info.get("view") == "camera" else "board"
+    if r[view] is None:      # the other view may stay empty: seen from the camera the drone can miss the red track completely
         return None
     return {"course": info.get("figure_label") or info.get("figure"), "drone": info.get("drone", ""), "setting": info.get("speed_label", ""),
             "experiment": info.get("experiment", "full"), "view": info.get("view", "board"), **r}
@@ -220,7 +222,7 @@ def race_flight(run: Path) -> Optional[Dict[str, Any]]:
         return res
 
     r2 = {"board": one(c["real"]), "camera": one(c["seen"])}
-    if r2["board"] is None or r2["camera"] is None:
+    if r2["camera" if s.get("view") == "camera" else "board"] is None:
         return None
     tag = str(s.get("session_id", ""))
     return {"course": "第三關", "drone": tag[tag.rfind("drone"):] if "drone" in tag else "", "setting": s.get("code", ""), "view": s.get("view", "board"), **r2}
@@ -278,7 +280,38 @@ def text(r: Dict[str, Any]) -> str:
         return (f"計分 {a['score']:.1f} 秒 ＝ 到 C {a['c_s']:.1f} 秒，出界 {a['left_red']} 次，碰黑 {a['black']} 次，"
                 f"{'停在平台上 −3' if a['platform'] else '沒有停在平台上'}")
     end = "" if a["finished"] else f"，只飛了 {a['part'] * 100:.0f} %"
-    return f"成績 {a['grade']:.1f}（RMSE {a['rmse_cm']:.1f} cm，{a['time_s']:.1f} 秒{end}）。助教若改用「{other}」：{b['grade']:.1f}"
+    return f"成績 {a['grade']:.1f}（RMSE {a['rmse_cm']:.1f} cm，{a['time_s']:.1f} 秒{end}）。助教若改用「{other}」：" + (f"{b['grade']:.1f}" if b is not None else "幾乎碰不到紅線，約 75")
+
+
+def _pad(s: str, n: int) -> str:
+    """Chinese letters take two places in the terminal."""
+    return s + " " * max(0, n - sum(2 if ord(c) > 0x2E7F or c in "①→" else 1 for c in s))
+
+
+def table(runs: List[Path]) -> None:
+    """One line per flight, newest first."""
+    row = lambda *q: print("  " + "".join(_pad(str(v), n) for v, n in zip(q, (13, 8, 6, 9, 7, 10, 9, 9, 10))) + (str(q[9]) if len(q) > 9 else ""))
+    row("時間", "關卡", "飛機", "設定", "修正", "成績", "秒數", "RMSE", "最大偏離", "備註")
+    print("  " + "-" * 98)
+    for run in reversed(runs):
+        when = f"{run.name[4:6]}/{run.name[6:8]} {run.name[9:11]}:{run.name[11:13]}"
+        r = flight(run)
+        if r is None:
+            row(when, "", "", "", "", "—", "—", "—", "—", "沒有可以計分的一圈（中止、實驗，或沒碰到紅線）")
+            continue
+        v = "camera" if r["view"] == "camera" else "board"
+        q, head = r[v], (when, r["course"], r["drone"].replace("drone", "") + " 號", r["setting"], {"board": "開", "camera": "關"}.get(r["view"], "折衷"))
+        if r["course"] == "第三關":
+            if q["score"] is None:
+                row(*head, "—", "—", "—", "—", f"沒飛到 {'C' if q['b_s'] is not None else 'B'}，出界 {q['left_red']} 次")
+            else:
+                row(*head, f"{q['score']:.1f} 秒", f"{q['c_s']:.1f}", "—", "—",
+                    f"出界 {q['left_red']}、碰黑 {q['black']}、{'停上平台' if q['platform'] else '沒停上平台'}")
+        else:
+            note = "" if q["finished"] else f"只飛了 {q['part'] * 100:.0f} %"
+            if r.get("experiment", "full") != "full":
+                note += f" 實驗 {r['experiment']}"
+            row(*head, f"{q['grade']:.1f}", f"{q['time_s']:.1f}", f"{q['rmse_cm']:.2f} cm", f"{q['max_cm']:.1f} cm", note)
 
 
 def main() -> None:
@@ -286,10 +319,15 @@ def main() -> None:
     ap.add_argument("runs", nargs="*", help="紀錄資料夾；不給就用最新的")
     ap.add_argument("--all", action="store_true", help="全部實飛")
     ap.add_argument("-n", type=int, default=12, help="最新幾趟")
+    ap.add_argument("--table", action="store_true", help="表格，只列圓形、方形、第三關的正式飛行")
     a = ap.parse_args()
-    runs = [Path(p) for p in a.runs] or (flights() if a.all else flights()[-a.n:])
+    found = [q for q in flights() if q.parent.parent.name != "logs" or q.parent.parent.parent.name != "report_mode"] if a.table else flights()
+    runs = [Path(p) for p in a.runs] or (found if a.all else found[-a.n:])
     if not runs:
         print("  還沒有實飛紀錄。")
+    if a.table and runs:
+        table(runs)
+        runs = []
     for run in runs:
         r = flight(run)
         if r is None:

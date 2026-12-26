@@ -741,6 +741,8 @@ def main() -> None:
     last_tof_id: Any = None   # telemetry packet used last
     notice: Tuple[str, float] = ("", 0.0)     # message in the picture and the time until which it is shown
     asked_takeoff = False
+    last_hud: Optional[np.ndarray] = None     # stays in the window with the result after the landing
+    keep_window = False
 
     def takeoff_problem(picture: np.ndarray) -> Optional[str]:
         """Last look before the take-off: the calibrated line must lie on the line of the live picture."""
@@ -1136,6 +1138,7 @@ def main() -> None:
                         break
                 if not dry_run and not getattr(driver, "landed", True):
                     print("[Mission] >>> 無法確認飛機已落地！請看著飛機，螺旋槳停了才靠近。")
+                last_hud = hud
                 print("[Mission] 已手動降落。" if not step_out["should_land"]
                       else "[Mission] 任務未完成，已自動降落。" if step_out.get("failsafe") else "[Mission] 任務完成並已降落！")
                 time.sleep(0.2)
@@ -1158,7 +1161,8 @@ def main() -> None:
             raw_writer.release()
         if hud_writer is not None:
             hud_writer.release()
-        if not args.headless:
+        keep_window = not args.headless and last_hud is not None and bool(records) and scene.geometric and not args.step_test
+        if not args.headless and not keep_window:
             cv2.destroyAllWindows()
 
     # Save telemetry logs (.csv & .mat for MATLAB analysis) + final effective config.yaml
@@ -1231,6 +1235,15 @@ def main() -> None:
                 mat_dict[k] = np.array([r[k] for r in records], dtype=np.float64)
             savemat(str(mat_path), mat_dict)
             print(f"[Log] 已儲存 MAT：{mat_path}")
+        if keep_window:  # all data are on the disk already
+            try:
+                import result_screen
+
+                result_screen.after_flight(win_name, last_hud, run_dir, records, info, last_hud.shape[1] - clean_bg.shape[1])
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Result] 成績畫面顯示失敗（飛行數據已存好，選單仍會顯示成績）：{exc}")
+            cv2.destroyAllWindows()
+            print("[Report] 產生報告圖，約 5 秒…")
         if scene.geometric and not args.no_report:  # all data are on the disk already
             try:
                 import flight_report
