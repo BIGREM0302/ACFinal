@@ -155,8 +155,9 @@ def expected_text(choice: Dict[str, Any], drone: str) -> str:
         setting = label("speeds", choice["speed"]) + ("" if choice["lap"] == "P1" else f" {choice['lap']}")
         if choice["lap"] != "P1":
             s = d["laps_sim"].get(choice["task"], {}).get(choice["speed"])
-            v = d["laps_flown"].get(choice["lap"], {}).get(choice["task"], {}).get(choice["speed"], {}).get(drone)
-            text = (f"{name} 實飛 {v[2]} 趟 {v[0]:.1f}～{v[1]:.1f}" if v else f"{choice['lap']} 這個設定還沒實飛") if choice["view"] == "board" else "只有評分修正「開」實飛過"
+            flown = d["laps_flown"].get(choice["lap"], {}).get(choice["task"], {}).get(choice["speed"], {})
+            flown = {k: v for k, v in flown.items() if not drone or k == drone}
+            text = ("　".join(f"{label('drone', k)} 實飛 {v[2]} 趟 {v[0]:.1f}～{v[1]:.1f}" for k, v in flown.items()) if flown else f"{choice['lap']} 這個設定還沒實飛") if choice["view"] == "board" else "只有評分修正「開」實飛過"
             if s and choice["view"] == "board":
                 text += f"；模擬 P1 {s[0]}、P2 {s[1]}、P3 {s[2]}"
     own = score.history(TASK_TEXT[choice["task"]][:3] if choice["task"] == "laser" else TASK_TEXT[choice["task"]], drone, setting, view_now(choice))
