@@ -1028,7 +1028,7 @@ def races(codes: Sequence[str], drone: str = "") -> List[Dict[str, Any]]:
 
 
 def fig_third_versions() -> None:
-    """第三關每一版的計分秒數與停上平台的比例"""
+    """第三關每一版的計分秒數與降落在平台上的比例"""
     fig, (ax, bx) = plt.subplots(1, 2, figsize=(12.1, 4.6), gridspec_kw={"width_ratios": (1.35, 1)})
     rng = np.random.default_rng(3)
     for n, (codes, _) in enumerate(VERSIONS):
@@ -1052,7 +1052,7 @@ def fig_third_versions() -> None:
     ax.plot([], [], color=INK, lw=2.6, label="中位數（下方數字）")
     ax.legend(ncol=2, loc="upper right", fontsize=12.5, columnspacing=1.0, handletextpad=0.4)
     ax.set(xticks=range(len(VERSIONS)), ylim=(6.2, 29.5), yticks=(10, 15, 20, 25), ylabel="計分秒數（愈少愈好）", title="每一趟的成績")
-    bx.set(xticks=range(len(VERSIONS)), ylim=(0, 116), ylabel="停在平台上（%）", title="停上平台的趟數", yticks=(0, 25, 50, 75, 100))
+    bx.set(xticks=range(len(VERSIONS)), ylim=(0, 116), ylabel="停在平台上（%）", title="降落在平台上的趟數", yticks=(0, 25, 50, 75, 100))
     ax.set_xticklabels([v[1] for v in VERSIONS], color=INK, fontsize=13.5)
     bx.set_xticklabels([v[1].replace("、L65", "\nL65").replace("L70 ", "L70\n") for v in VERSIONS], color=INK, fontsize=12.5)
     for a in (ax, bx):
@@ -1224,7 +1224,7 @@ def fig_landing_probe() -> None:
     ax.axhspan(-15, 15, color="#2b2f36", alpha=0.13, lw=0)
     ax.text(t[edge] + 0.12, 13, "平台（寬 30 cm）", va="top", fontsize=12.5)
     ax.plot(t, aim, color=MODEL, ls=(0, (5, 2)), label="目標")
-    ax.plot(t, y, color=MEAS, label="飛機的位置")
+    ax.plot(t, y, color=MEAS, label="無人機的位置")
     ax.set(ylabel="離平台中心（cm）\n＋：靠板子", ylim=(-42, 38), xlim=(t[0], t[-1] + 0.45))
     ax.legend(loc="upper right", ncol=2, fontsize=12.5)
     bx.plot(t, deck, ".", ms=5, color=SIM)
