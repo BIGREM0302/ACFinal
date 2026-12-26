@@ -39,6 +39,7 @@ class BoardCamera:
     shape: str = "other"      # circle / square / other, recognised by the fit
     fit_cm: float = math.nan  # rms distance between the figure in the picture and the ideal one [cm]
     notes: List[str] = field(default_factory=list)
+    height_fit: Optional[float] = None  # height of the lens that the perspective of the square shows [cm]
 
     def __post_init__(self) -> None:
         self._update()
@@ -79,7 +80,7 @@ class BoardCamera:
         r = lambda v, n=5: round(float(v), n)
         return {"focal_px": r(self.focal_px, 1), "distance_cm": r(self.distance, 1), "height_cm": r(self.height, 1),
                 "offset_x_cm": r(self.offset_x, 1), "pitch": r(self.pitch), "yaw": r(self.yaw), "roll": r(self.roll),
-                "shape": self.shape, "fit_cm": r(self.fit_cm, 2)}
+                "shape": self.shape, "fit_cm": r(self.fit_cm, 2), "height_fit_cm": None if self.height_fit is None else r(self.height_fit, 1)}
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -136,6 +137,19 @@ def _solve(cam: BoardCamera, names: List[str], residual, x0: List[float], scale:
     return cam
 
 
+def height_from_square(cam: BoardCamera, pts: np.ndarray, size: float, center: Vec2) -> BoardCamera:
+    """The same camera with a free height: seen from above or below, the sides of the square converge."""
+    c = BoardCamera(cam.focal_px, cam.cx, cam.cy, cam.distance, cam.height, cam.offset_x, cam.pitch, cam.yaw, cam.roll, "square", cam.fit_cm, list(cam.notes))
+    q = np.abs(cam.to_plane(pts) - np.asarray(center))
+    straight = np.minimum(q[:, 0], q[:, 1]) < 0.5 * size - 12.0
+    res = lambda k: np.clip(np.nan_to_num(shape_error(k.to_plane(pts), "square", size, center)[straight], nan=99.0), -30.0, 30.0)
+    names = ["distance", "pitch", "yaw", "roll", "height"]
+    _solve(c, names, res, [getattr(cam, n) for n in names], [40.0, 0.05, 0.05, 0.05, 30.0], 60)
+    if 80.0 <= c.height <= 170.0:
+        c.height_fit, c.fit_cm = c.height, float(np.sqrt(np.mean(res(c) ** 2)))
+    return c
+
+
 def fit_camera(line_px: np.ndarray, cfg: Dict[str, Any], frame_wh: Optional[Tuple[int, int]] = None,
                raw_line_px: Optional[np.ndarray] = None) -> BoardCamera:
     """Camera pose from the white line in the picture.
@@ -156,6 +170,9 @@ def fit_camera(line_px: np.ndarray, cfg: Dict[str, Any], frame_wh: Optional[Tupl
     base = dict(focal_px=f, cx=0.5 * w - ox, cy=0.5 * h - oy, height=float(g.get("camera_height_cm", 110.0)),
                 offset_x=float(g.get("camera_right_cm", 0.0)))
     dist0 = float(g.get("camera_board_cm", 430.0))
+    measured = bool(g.get("height_from_line", False))     # lap version P2: the height of the lens is measured, not assumed
+    if measured and (g.get("pose") or {}).get("height_fit_cm"):
+        base["height"] = float(g["pose"]["height_fit_cm"])   # a circle does not show it: use what the last square has shown
     pts = np.asarray(line_px if raw_line_px is None else raw_line_px, float)
     mid = 0.5 * (pts.min(axis=0) + pts.max(axis=0))
 
@@ -179,6 +196,14 @@ def fit_camera(line_px: np.ndarray, cfg: Dict[str, Any], frame_wh: Optional[Tupl
             best = cam
     tol = float(g.get("shape_tolerance_cm", 1.1))
     if best.fit_cm <= tol and abs(best.roll) < 0.12:
+        if best.shape == "square":
+            free = height_from_square(best, pts, size, center)
+            best.height_fit = free.height_fit
+            if measured and best.height_fit is not None:
+                free.notes.append(f"由方形的透視算出鏡頭離地 {free.height:.0f} cm")
+                best = free
+        else:
+            best.height_fit = (g.get("pose") or {}).get("height_fit_cm")
         d = best.distance - dist0
         best.notes.append(f"圖形辨識為{'圓形' if best.shape == 'circle' else '方形'}（與理想 {size:.0f} cm 圖形平均差 {best.fit_cm:.2f} cm）")
         if abs(d) > 12.0:

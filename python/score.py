@@ -114,18 +114,44 @@ def _table(file: Path, names: List[str]) -> Dict[str, np.ndarray]:
     return {n: np.array(v) for n, v in zip(names, out)}
 
 
-def lap_flight(run: Path) -> Optional[Dict[str, Any]]:
-    """Grade of a stored circle / square / polygon flight, both ways of looking at the drone."""
+def real_path(run: Path, d: Dict[str, np.ndarray], cam: Dict[str, Any]) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Projection onto the board with the distance that the width of the drone shows, smoothed over the whole flight.
+
+    The controller has to use the distance it knows at that moment, and P1 underestimates large distances. Afterwards the
+    width of every picture is known: from data.csv, or from span.csv for older flights (measure_width.py)."""
+    gap = _table(run / "data.csv", ["gap_span_cm"])["gap_span_cm"]
+    if not np.isfinite(gap).any() and (run / "span.csv").exists():
+        gap = _table(run / "span.csv", ["gap_span_cm"])["gap_span_cm"]
+    if len(gap) != len(d["time_s"]) or np.isfinite(gap).mean() < 0.4:
+        return None
+    gap = _smooth(_smooth(gap, 9, 3, np.nanmedian), 7, 2, np.nanmean)
+    ok = np.isfinite(gap)
+    i = np.arange(len(gap))
+    near = np.abs(i[:, None] - i[ok][None]).min(1) <= 10        # bridge short holes only
+    gap = np.where(near, np.interp(i, i[ok], gap[ok]), math.nan)
+    k = (cam["distance_cm"] - gap) / cam["distance_cm"]
+    fx, fy = cam["offset_x_cm"], -cam["height_cm"]
+    return fx + (d["x_camera_cm"] - fx) * k, fy + (d["y_camera_cm"] - fy) * k
+
+
+def lap_flight(run: Path, measured: bool = True) -> Optional[Dict[str, Any]]:
+    """Grade of a stored circle / square / polygon flight, both ways of looking at the drone.
+
+    measured=False: with the distance the program believed in during the flight (all numbers of the report of 2026-12-26)."""
     info = json.loads((run / "info.json").read_text(encoding="utf-8"))
     line = info.get("line_cm")
     if not line or info.get("kind", "lap") not in ("lap", "tracking"):
         return None
     d = _table(run / "data.csv", ["time_s", "x_board_cm", "y_board_cm", "x_camera_cm", "y_camera_cm"])
-    r = {v: score_lap(d["time_s"], d[f"x_{v}_cm"], d[f"y_{v}_cm"], np.array(line, float)) for v in ("board", "camera")}
+    path = real_path(run, d, info["camera"]) if measured and info.get("camera") else None
+    exact = path is not None
+    xy = {"board": path or (d["x_board_cm"], d["y_board_cm"]), "camera": (d["x_camera_cm"], d["y_camera_cm"])}
+    r = {v: score_lap(d["time_s"], *xy[v], np.array(line, float)) for v in ("board", "camera")}
     view = "camera" if info.get("view") == "camera" else "board"
     if r[view] is None:      # the other view may stay empty: seen from the camera the drone can miss the red track completely
         return None
-    return {"course": info.get("figure_label") or info.get("figure"), "drone": info.get("drone", ""), "setting": info.get("speed_label", ""),
+    return {"course": info.get("figure_label") or info.get("figure"), "drone": info.get("drone", ""), "exact": exact, "path": xy["board"],
+            "setting": info.get("speed_label", "") + ("" if info.get("lap_version", "P1") == "P1" else f" {info['lap_version']}"),
             "experiment": info.get("experiment", "full"), "view": info.get("view", "board"), **r}
 
 
@@ -290,7 +316,7 @@ def _pad(s: str, n: int) -> str:
 
 def table(runs: List[Path]) -> None:
     """One line per flight, newest first."""
-    row = lambda *q: print("  " + "".join(_pad(str(v), n) for v, n in zip(q, (13, 8, 6, 9, 7, 10, 9, 9, 10))) + (str(q[9]) if len(q) > 9 else ""))
+    row = lambda *q: print("  " + "".join(_pad(str(v), n) for v, n in zip(q, (13, 8, 6, 10, 7, 10, 9, 9, 10))) + (str(q[9]) if len(q) > 9 else ""))
     row("時間", "關卡", "飛機", "設定", "修正", "成績", "秒數", "RMSE", "最大偏離", "備註")
     print("  " + "-" * 98)
     for run in reversed(runs):
@@ -308,7 +334,8 @@ def table(runs: List[Path]) -> None:
                 row(*head, f"{q['score']:.1f} 秒", f"{q['c_s']:.1f}", "—", "—",
                     f"出界 {q['left_red']}、碰黑 {q['black']}、{'停上平台' if q['platform'] else '沒停上平台'}")
         else:
-            note = "" if q["finished"] else f"只飛了 {q['part'] * 100:.0f} %"
+            note = "" if r.get("exact", True) else "舊算法，約高 1～2 分 "
+            note += "" if q["finished"] else f"只飛了 {q['part'] * 100:.0f} %"
             if r.get("experiment", "full") != "full":
                 note += f" 實驗 {r['experiment']}"
             row(*head, f"{q['grade']:.1f}", f"{q['time_s']:.1f}", f"{q['rmse_cm']:.2f} cm", f"{q['max_cm']:.1f} cm", note)

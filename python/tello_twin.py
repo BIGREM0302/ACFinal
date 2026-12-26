@@ -66,8 +66,13 @@ class TwinParams:
     hover_end: float = 78.0      # ... to this one
     hover_tau: float = 1.6
     # Geometry
+    roll_wait_s: float = 0.0     # after the take-off the drone answers to the left / right command later than to up / down
     push_x: float = 0.0          # speed toward the board per cm/s to the right and upward (2026-12-25)
     push_up: float = 0.0
+    depth_lag_s: float = 0.0     # > 0: pitch axis as measured in the videos of 55 laps (first-order lag, delay, pull of the board)
+    depth_delay_s: float = 0.45
+    corner_kick: float = 0.0     # push to the board in the first second of the way to the right along the floor [cm/s]
+    suction: float = 0.0         # pull of the board [cm/s] x (65 / gap - 1)
     wall_gap: float = 50.0
     cam_dist: float = 450.0
     body_w: float = 17.0
@@ -141,6 +146,21 @@ def _curved(w: float, k: float) -> float:
     return w * (1.0 + k * (a / 40.0 - 0.6))
 
 
+def video_depth(p: TwinParams, rng: np.random.Generator, level: float = 1.0) -> TwinParams:
+    """Forward / backward motion as in the videos of 2026-12-25 and 26. One flight in seven (just after a battery change)
+    drifts to the camera instead of to the board."""
+
+    def n(s: float) -> float:
+        return float(np.clip(rng.normal(0.0, 1.0), -2.0, 2.0)) * s * level
+
+    cold = rng.random() < 0.14 * min(1.0, level)
+    top = float(np.clip(80.0 + n(13.0), 57.0, 110.0))                    # height at the hand-over, 35 flights
+    wake = 2.40 + n(0.04) if rng.random() < 0.65 else float(rng.uniform(2.9, 3.9))    # obeys rc from here on, late when not warmed up
+    return replace(p, t_wake=wake, roll_wait_s=0.25, z_soft_s=0.05, hover_top=max(60.5, top), hover_end=top, hover_tau=1.6, hover_dx=n(3.3), depth_lag_s=0.7 * (1 + n(0.15)), depth_delay_s=0.45 + n(0.08), ky=1.7 * (1 + n(0.13)), dby=4.5 + n(0.8), suction=7.0 + n(1.5),
+                   by=float(rng.uniform(-20.0, -5.0)) if cold else 6.0 + n(3.5), push_x=0.07 + n(0.05), push_up=-0.02 + n(0.05),
+                   corner_kick=max(0.0, 28.0 + n(9.0)), dvy=6.0, tcy=1.2, yaw=math.radians(n(2.0)), wall_gap=66.0 + n(7.0))
+
+
 class _VelocityLoop:
     """Second-order velocity response with an optional first-order input lag."""
 
@@ -177,6 +197,8 @@ class TelloTwin:
         self._amp = [p.dvx * math.sqrt(2 * h / p.tcx), p.dvz * math.sqrt(2 * h / p.tcz), p.dvy * math.sqrt(2 * h / p.tcy),
                      p.ox * math.sqrt(4 * h), p.oz * math.sqrt(4 * h)]
         self._noise: List[List[float]] = []
+        self.vy = 0.0
+        self._t_low: Optional[float] = None
         self.dx, self.dz, self.dy = float(rng.normal(0, 0.5 * p.dvx)), 0.0, 0.0
         self.wx = self.wz = 0.0
         self.ww, self._t_meas = float(rng.normal(0.0, p.ow)), 0.0
@@ -235,12 +257,16 @@ class TelloTwin:
                     goal = self.floor - (p.hover_end + (p.hover_top - p.hover_end) * math.exp(-max(0.0, t - top) / p.hover_tau))
                 self.vz = -k * (self.y - goal) / 0.42
                 self.vx = 0.5 * self.dx
+                if p.depth_lag_s > 0.0:      # drifts forward or backward from the first moment
+                    self.vy += h * (p.by - self.vy) / p.depth_lag_s
+                    self.gap -= 0.6 * self.vy * h
                 self.x += self.vx * h
                 self.y += self.vz * h
                 continue
-            a = self._active(t - p.taux)[0] if t - p.taux >= p.t_wake else 0
+            a = self._active(t - p.taux)[0] if t - p.taux >= p.t_wake + p.roll_wait_s else 0
             c = self._active(t - p.tauz)[2] if t - p.tauz >= p.t_wake else 0
-            b = self._active(t - 0.12)[1] if t - 0.12 >= p.t_wake else 0
+            back = p.depth_delay_s if p.depth_lag_s > 0.0 else 0.12
+            b = self._active(t - back)[1] if t - back >= p.t_wake else 0
             slip = self._slip(t)
             hgt = max(-1.6, min(1.6, (self.y_mid - self.y) / 75.0))
             w = p.kx * (1.0 + p.kx_slope * hgt) * _dead_zone(a, p.dbx) * (0.4 if slip > 0 else 1.0)
@@ -251,7 +277,15 @@ class TelloTwin:
                 soft *= 0.7
             self.vx = self.lx.step(w + p.bx) + self.dx
             self.vz = self.lz.step(soft * p.kz * _dead_zone(-c, p.dbz) + p.bz + slip) + self.dz
-            vy = self.ly.step(p.ky * _dead_zone(b, p.dby) + p.by) + self.dy
+            if p.depth_lag_s > 0.0:
+                pull = p.suction * (65.0 / max(12.0, self.gap) - 1.0)
+                if self.vx > 15.0 and self.floor - self.y < 85.0:
+                    self._t_low = t if self._t_low is None else self._t_low
+                    pull += p.corner_kick * math.exp(-max(0.0, t - self._t_low - 0.6) / 0.5)
+                self.vy += h * (p.ky * _dead_zone(b, p.dby) + p.by + pull - self.vy) / p.depth_lag_s
+                vy = self.vy + self.dy
+            else:
+                vy = self.ly.step(p.ky * _dead_zone(b, p.dby) + p.by) + self.dy
             self.x += (self.vx - p.yaw * vy) * h
             self.y += self.vz * h
             self.gap -= (vy + p.yaw * self.vx + p.push_x * self.vx - p.push_up * self.vz) * h

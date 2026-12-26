@@ -305,6 +305,7 @@ def main() -> None:
     parser.add_argument("--drone", default=None, help="drone1, drone2 or auto (recognised by the Wi-Fi name); default: config.yaml")
     parser.add_argument("--view", choices=list(profiles.VIEWS), default=None,
                         help="Scoring view: board = corrected projection onto the board, camera = as seen in the camera picture")
+    parser.add_argument("--lap", choices=list(profiles.LAPS), default="P1", help="Version of the lap controller, profiles/lap_versions.yaml")
     parser.add_argument("--experiment", default=None, help="Controller variant from profiles/experiments.yaml (ablation)")
     parser.add_argument("--step-test", action="store_true", help="Automatic step-response flight with several PID gains instead of the lap")
     parser.add_argument("--no-report", action="store_true", help="Do not write figures and tables after the flight")
@@ -364,9 +365,10 @@ def main() -> None:
     if predictive:
         args.speed_preset = args.speed_preset or str(cfg["project"].get("speed", "safe"))
         speed_label = profiles.apply_speed(cfg, args.speed_preset)
+        lap_label = profiles.apply_lap(cfg, args.lap)
         if args.experiment and not args.step_test:
             experiment_label = profiles.apply_experiment(cfg, args.experiment)
-        print(f"[Setup] {drone_label}（{wifi or '模擬／未辨識 Wi-Fi'}） | 評分基準：{view_label} | 速度：{speed_label} | {experiment_label}")
+        print(f"[Setup] {drone_label}（{wifi or '模擬／未辨識 Wi-Fi'}） | 評分基準：{view_label} | 控制器：{lap_label} | 速度：{speed_label} | {experiment_label}")
         for key, val in (("cruise_vx_cm_s", args.vx), ("climb_cm_s", args.vup), ("descent_cm_s", args.vdown)):
             if val is not None:
                 cfg["controller"]["predictive"].update({key: max(10.0, min(75.0, float(val))), "theme2_fast": None})
@@ -467,7 +469,7 @@ def main() -> None:
     out_dir = Path(cfg["_meta"]["output_dir"])
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    kind = "step" if args.step_test else (args.speed_preset or "custom") + (f"_{args.experiment}" if args.experiment and args.experiment != "full" else "")
+    kind = "step" if args.step_test else (args.speed_preset or "custom") + (f"_{args.experiment}" if args.experiment and args.experiment != "full" else "") + ("" if args.lap == "P1" else f"_{args.lap}")
     run_name = f"{timestamp}_{drone}_{cfg['project']['scoring_view']}_{kind}{'_sim' if dry_run else '_live'}"
     run_dir = out_dir / run_name
 
@@ -643,6 +645,7 @@ def main() -> None:
         profiles.save_pose(scene.cam)
     if dry_run and scene.geometric:
         cfg["drone"]["size_const"] = scene.gap.k0 = SIM_SIZE_CONST
+        scene.span.scale = 1.028
 
     # 3. Drone driver setup (check connection AND battery BEFORE creating run_dir!)
     if dry_run:
@@ -859,6 +862,7 @@ def main() -> None:
                 wall_gap_px=det.wall_gap_px if fresh_frame else None,
                 gap_cm=scene.gap_cm,
                 gap_rate_cm_s=scene.gap_rate,
+                gap_loop=scene.loop,
             )
             target_mu, nearest_mu = step_out["target_px"], step_out["nearest_px"]  # control coordinates; the display needs pixels
             step_out["target_px"], step_out["nearest_px"] = scene.to_picture(target_mu), scene.to_picture(nearest_mu)
@@ -877,6 +881,7 @@ def main() -> None:
                 driver.send_rc(*rc)
                 t_sent = time.perf_counter()
                 mission.mark_sent(t_sent)
+                scene.sent(rc)
                 send_ms = (t_sent - t_loop_start) * 1e3
 
             if step_out["should_land"]:
@@ -1184,7 +1189,7 @@ def main() -> None:
         info = {
             "run": run_dir.name, "kind": "step" if args.step_test else "lap", "dry_run": dry_run, "finished": finished,
             "drone": cfg["project"].get("drone"), "drone_label": drone_label, "wifi": wifi, "view": scene.view, "view_label": view_label,
-            "speed": cfg["project"].get("speed"), "speed_label": speed_label, "speed_scale": mission.speed_scale,
+            "speed": cfg["project"].get("speed"), "speed_label": speed_label, "speed_scale": mission.speed_scale, "lap_version": args.lap,
             "experiment": cfg["project"].get("experiment", "full"), "experiment_label": experiment_label,
             "figure": scene.cam.shape, "figure_label": {"circle": "圓形", "square": "方形"}.get(scene.cam.shape, "多邊形"),
             "battery_start": rows[0]["bat"], "battery_end": rows[-1]["bat"], "touchdown_s": round(touchdown_s, 2) if math.isfinite(touchdown_s) else None,
@@ -1239,7 +1244,7 @@ def main() -> None:
             try:
                 import result_screen
 
-                result_screen.after_flight(win_name, last_hud, run_dir, records, info, last_hud.shape[1] - clean_bg.shape[1])
+                result_screen.after_flight(win_name, last_hud, run_dir, records, info, last_hud.shape[1] - clean_bg.shape[1], scene)
             except Exception as exc:  # noqa: BLE001
                 print(f"[Result] 成績畫面顯示失敗（飛行數據已存好，選單仍會顯示成績）：{exc}")
             cv2.destroyAllWindows()

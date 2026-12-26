@@ -19,6 +19,7 @@ CHOICE_FILE = FOLDER / "last_choice.yaml"   # what the menu used last
 MY_LAP = FOLDER / "my_lap.yaml"             # speed "mine": the team's own numbers
 SPEEDS = ("conservative", "safe", "fast", "ultra", "mine")
 VIEWS = ("board", "middle", "camera")
+LAPS = ("P1", "P2")           # versions of the lap controller, profiles/lap_versions.yaml
 
 
 def read(path: Path) -> Dict[str, Any]:
@@ -107,6 +108,16 @@ def apply_speed(cfg: Dict[str, Any], speed: str) -> str:
     return label
 
 
+def apply_lap(cfg: Dict[str, Any], lap: str) -> str:
+    """Version of the lap controller. P1 changes nothing: it is the program that flew on 2026-12-25 and 26."""
+    d = dict(read(FOLDER / "lap_versions.yaml")[lap])
+    label = str(d.pop("label", lap))
+    d.pop("note", None)
+    merge(cfg, d)
+    cfg["project"]["lap_version"] = lap
+    return label
+
+
 def apply_experiment(cfg: Dict[str, Any], name: str) -> str:
     """One changed part of the controller; everything else stays the same (ablation for the report)."""
     d = dict(read(FOLDER / "experiments.yaml")[name])
@@ -129,6 +140,7 @@ def load_pose(cfg: Dict[str, Any]) -> None:
 def save_pose(cam: Any) -> None:
     if cam.shape in ("circle", "square"):
         d = cam.to_dict()
+        d["height_fit_cm"] = d["height_fit_cm"] or read(POSE_FILE).get("height_fit_cm")
         with POSE_FILE.open("w", encoding="utf-8") as f:
             f.write("# 一鍵校正時由圓形或方形算出的相機姿態；換成多邊形而相機沒動時會沿用\n")
-            yaml.safe_dump({k: d[k] for k in ("distance_cm", "pitch", "yaw", "roll", "shape", "fit_cm")}, f, sort_keys=False)
+            yaml.safe_dump({k: d[k] for k in ("distance_cm", "pitch", "yaw", "roll", "shape", "fit_cm", "height_fit_cm")}, f, sort_keys=False)

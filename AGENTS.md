@@ -8,7 +8,7 @@
 
 1. **真飛機只能由人在現場起飛。** 不要自己執行任何 `LIVE`、`--live` 或 `warm_up.py`。測試都用模擬。
 2. **不要降低防墜保護**：`python/mission_manager.py` 的 `_apply_fall_arrest_guard`、`guard_margin_cm_s`、`guard_slip_cm_s`，以及各速度的 `descent_cm_s`（最多 44）。
-3. **12/25 實飛過的版本不能改**：第三關 L63、L65、L66、L67、L68，圓形、方形的保守、安全、快速、極速。要調就用「自訂」或開新版本。
+3. **12/25 實飛過的版本不能改**：第三關 L63、L65、L66、L67、L68，圓形、方形的 P1（保守、安全、快速、極速）。要調就用「自訂」、P2 或開新版本（`profiles/lap_versions.yaml`）。
 4. **飛行中不能有人工介入**，第三關的綠光筆除外。不要加入飛行中的手動修正鍵。
 5. **紀錄檔不要刪、也不要推上 git**：`logs/`、`classmate/logs/`、`report_mode/logs/`。這個 repo 是公開的，不要放個資、密碼或助教的檔案。
 6. `*.bat`、`*.cmd` 必須是純 CRLF。`config.backup.yaml` 是現場備份，不要覆蓋。
@@ -34,7 +34,7 @@
 .venv\Scripts\python classmate\laser\race_bench.py L67 L68 L69F MY -n 100 --pen-early
 ```
 
-- 第一個模擬圓形、方形，印出成績、RMSE、秒數、是否飛滿一圈。`--set controller.predictive.x.kp=2.3` 可以臨時換一個參數。
+- 第一個模擬圓形、方形，`--laps P1,P2` 比較兩個控制器版本，印出成績、RMSE、秒數、是否飛滿一圈。`--set controller.predictive.x.kp=2.3` 可以臨時換一個參數。
 - 第二個模擬第三關，印出計分秒數、出界次數、停上平台的比例。`--wind` 加上側風，`--view camera` 用攝影機畫面計分，`--pen-early` 表示光點提早往左帶。
 - 模擬的模型由 12/25 的實飛紀錄鑑別而來。絕對數字和實飛會有落差，**用來比較兩個版本就好**。
 
@@ -59,6 +59,8 @@
 | `python/path_controller.py` | 主要的控制器：參考軌跡、前饋 + PID、延遲補償（Smith 型預測）、卡爾曼觀測器、線上增益估計 |
 | `python/mission_manager.py` | 飛行階段、離板距離 PI 控制、防墜保護 |
 | `python/board_geometry.py`、`scene.py` | 相機模型、把飛機投影到板子、離板距離估計 |
+| `python/depth_loop.py` | P2 的離板距離：量機身寬度、觀測器、控制器 |
+| `python/measure_width.py` | 用錄影替舊紀錄補量機身寬度，成績才準 |
 | `python/score.py` | 照助教規則估計成績 |
 | `python/result_screen.py` | 圓形、方形降落後的成績畫面（按 `G` 關閉） |
 | `python/flight_report.py`、`control_theory.py` | 每趟的報告圖：時域規格、波德圖、根軌跡 |
@@ -81,7 +83,7 @@
 | `x_camera_cm`、`y_camera_cm` | 畫面上看到的位置（「關」用的） |
 | `x_ref`、`x_est`、`x_e`、`x_p`、`x_i`、`x_d`、`x_ff` | 參考點、估計位置、誤差、P、I、D、前饋。垂直方向是 `z_` 開頭 |
 | `rc_a`、`rc_b`、`rc_c` | 送出的指令：左右、前後、上下（−100～100） |
-| `gap_cm` | 離板距離，目標 65 |
+| `gap_cm`、`gap_span_cm` | 離板距離，目標 65：控制器當時以為的、由機身寬度量的（比較準） |
 | `guard` | 大於 0 表示防墜保護正在作用 |
 | `loop_ms`、`bat` | 每圈時間、電量 |
 

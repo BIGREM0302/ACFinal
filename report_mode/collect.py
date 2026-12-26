@@ -156,7 +156,7 @@ def hover_flight(job: Tuple[str, str, List[Dict[str, str]]]) -> List[Dict[str, A
 def lap_record(run: Path, name: str = "") -> Optional[Dict[str, Any]]:
     """RMSE, time and grade as the teaching assistants compute them, plus what only our own record can show."""
     f = Flight(run)
-    g = score.lap_flight(run)
+    g = score.lap_flight(run, measured=False)
     if g is None:
         return None
     view = "camera" if f.info.get("view") == "camera" else "board"

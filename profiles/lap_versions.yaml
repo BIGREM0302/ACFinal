@@ -1,0 +1,29 @@
+# 圓形、方形的控制器版本（選單按 C 切換）。P1 = 12/26 下午實飛的版本，內容是空的：完全照 config.yaml。
+P1:
+  label: "P1"
+  note: "★ 12/25、12/26 實飛的版本，成績最穩定。先用它"
+P2:
+  label: "P2 待試飛"
+  note: "離板控制重做：機身寬度量距離、補償前後反應慢 1 秒，往板子也能用力推。圓形改從右側切入"
+  geometry:
+    height_from_line: true    # 鏡頭高度由方形白線的透視算出；圓形沿用最近一次方形算出的高度
+    join_height_circle_cm: 134.0   # 圓形從最右側往上切入，起飛點 75 cm，和方形相同
+  controller:
+    gap_law: model
+    gap_loop:                 # 由 12/25、12/26 共 55 趟的錄影鑑別
+      gain: 1.7               # 前後推力 (cm/s / RC)
+      deadzone_rc: 4.5
+      lag_s: 0.7              # 速度反應的時間常數
+      delay_s: 0.45           # 指令到開始動的延遲
+      push_right: -0.07       # 往右飛時被推向板子 (每 cm/s)
+      suction_cm_s: 2.0       # 靠近板子時的吸力
+      drift_cm_s: -6.0        # 起始漂移，- = 往板子
+      wn: 1.5                 # 迴路快慢 (rad/s)
+      zeta: 0.9
+      max_speed_cm_s: 24.0
+      near_cm: 45.0
+      max_speed_near_cm_s: 34.0
+      max_rc: 30              # 往前、往後都一樣
+      slew_rc_s: 120.0
+      span_noise_cm: 9.0
+      drift_noise: 2.0          # 漂移估計的反應；用 40 趟實飛回放選的，太大會追著雜訊跑

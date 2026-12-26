@@ -46,8 +46,9 @@ def card(r: Optional[Dict[str, Any]], info: Dict[str, Any]) -> List[Tuple[str, s
         rows.append(("精確度／時間", f"{a['accuracy']:.1f}／70　{a['time']:.1f}／30", INK, 19))
         b = r["camera" if v == "board" else "board"]
         rows.append(("助教沒投影時" if v == "board" else "助教有投影時", f"{b['grade']:.1f} 分" if b is not None else "約 75 分", MUTED, 19))
-    if info.get("gap_cm") is not None and abs(info["gap_cm"] - 65.0) > 20.0:
-        rows.append(("離板距離", f"平均 {info['gap_cm']:.0f} cm（目標 65）", WARN, 19))
+    if info.get("gap_cm") is not None:
+        off = info.get("gap_off_cm") or 0.0
+        rows.append(("離板距離", f"平均 {info['gap_cm']:.0f} cm、偏差 {off:.0f} cm", WARN if off > 20.0 or abs(info["gap_cm"] - 65.0) > 20.0 else INK, 19))
     if info.get("battery_end") is not None:
         rows.append(("電量", f"{info.get('battery_start')} → {info['battery_end']} %", WARN if info["battery_end"] < 50 else INK, 19))
     return rows
@@ -61,7 +62,7 @@ def draw(hud: np.ndarray, r: Optional[Dict[str, Any]], info: Dict[str, Any]) -> 
     im = Image.fromarray(cv2.cvtColor(hud, cv2.COLOR_BGR2RGB))
     d = ImageDraw.Draw(im)
     d.rectangle((x0, 0, w, h), fill=BACK)
-    head = f"{info.get('figure_label', '')}　{info.get('speed_label', '')}　{info.get('drone_label', '')}"
+    head = f"{info.get('figure_label', '')}　{info.get('speed_label', '')}　{info.get('lap_version', 'P1')}　{info.get('drone_label', '')}"
     if info.get("dry_run"):
         head = "模擬　" + head
     d.text((x0 + 22, 16), head, font=_font(21, True), fill=INK)
@@ -88,6 +89,24 @@ def draw(hud: np.ndarray, r: Optional[Dict[str, Any]], info: Dict[str, Any]) -> 
     return cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
 
 
+def on_board(hud: np.ndarray, cam: Any, x: np.ndarray, y: np.ndarray, lap: Dict[str, Any]) -> np.ndarray:
+    """The scored path on the board (green). The red path is where the camera sees the drone, 65 cm in front of the board."""
+    p = np.column_stack([x, y])
+    p = p[np.isfinite(p).all(1)][lap["i0"]:lap["i1"] + 1]        # i0, i1 count the pictures in which the drone was seen
+    out = hud.copy()
+    if len(p) > 1:
+        cv2.polylines(out, [np.round(cam.to_picture(p)).astype(np.int32).reshape(-1, 1, 2)], False, (80, 230, 80), 2, cv2.LINE_AA)
+    im = Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
+    d = ImageDraw.Draw(im)
+    h = out.shape[0]
+    d.rectangle((0, h - 30, 470, h), fill=BACK)
+    at = 10
+    for text, colour in (("綠：投影到板子（計分）", (80, 230, 80)), ("青：白線", (0, 255, 255)), ("紅：鏡頭看到的飛機", (255, 90, 90))):
+        d.text((at, h - 15), text, font=_font(15, True), fill=colour, anchor="lm")
+        at += int(d.textlength(text, font=_font(15, True))) + 18
+    return cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
+
+
 def show(window: str, picture: np.ndarray) -> None:
     """Waits for G (or Enter, or closing the window). Keys pressed before the picture was visible do not count."""
     cv2.imshow(window, picture)
@@ -105,7 +124,8 @@ def show(window: str, picture: np.ndarray) -> None:
             return
 
 
-def after_flight(window: str, hud: np.ndarray, run: Path, records: List[Dict[str, Any]], info: Dict[str, Any], panel_px: int) -> None:
+def after_flight(window: str, hud: np.ndarray, run: Path, records: List[Dict[str, Any]], info: Dict[str, Any], panel_px: int,
+                 scene: Any = None) -> None:
     """Reads the stored flight (the same numbers as in the menu) and keeps the result in the window."""
     import score
 
@@ -113,4 +133,9 @@ def after_flight(window: str, hud: np.ndarray, run: Path, records: List[Dict[str
     r = score.flight(run)
     print(f"\n  ★ {score.text(r) if r is not None else score.NO_LAP}")
     print("  影像視窗會停在成績畫面。點一下視窗，按 G 關閉。")
-    show(window, draw(hud, r, {**info, "gap_cm": float(np.mean(gap)) if gap else None, "panel_px": panel_px}))
+    span = [q["gap_span_cm"] for q in records if q.get("phase") == "TRACKING" and math.isfinite(q.get("gap_span_cm", math.nan))]
+    gap = span or gap
+    away = float(np.sqrt(np.mean((np.array(gap) - 65.0) ** 2))) if gap else None
+    if r is not None and r["view"] != "camera" and r.get("exact") and scene is not None:
+        hud = on_board(hud, scene.cam, *r["path"], r["board"])
+    show(window, draw(hud, r, {**info, "gap_cm": float(np.mean(gap)) if gap else None, "gap_off_cm": away, "panel_px": panel_px}))

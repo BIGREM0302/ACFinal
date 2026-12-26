@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from board_geometry import BoardCamera, GapEstimator, SilhouetteWidth, fit_camera
+from depth_loop import GapLoop, SpanWidth, gap_from_span
 from track_extractor import SceneReference
 
 Vec2 = Tuple[float, float]
@@ -26,6 +27,7 @@ class FlatScene:
     """Picture coordinates scaled by px2cm, no geometry."""
 
     geometric = False
+    loop = None
 
     def __init__(self, cfg: Dict[str, Any], ref: SceneReference, frames: List[np.ndarray]):
         self.ref = self.ref_px = ref
@@ -39,6 +41,8 @@ class FlatScene:
     def begin_takeoff(self) -> None: ...
     def lock(self) -> None: ...
     def observe(self, frame: np.ndarray, raw_px: Optional[Vec2], tof: Optional[float], dt: float, airborne: bool) -> None: ...
+
+    def sent(self, rc: Tuple[int, int, int, int]) -> None: ...
 
     def to_mission(self, px: Optional[Vec2]) -> Optional[Vec2]:
         return px
@@ -66,7 +70,10 @@ class BoardScene:
         cfg["project"]["camera_fit"] = self.cam.to_dict()
 
         line = self.cam.to_plane(ref.waypoints_px)
-        k = self._launch_index(line, float(g.get("join_height_cm", 88.0)))
+        join = float(g.get("join_height_cm", 88.0))
+        if self.cam.shape == "circle":
+            join = float(g.get("join_height_circle_cm", join))
+        k = self._launch_index(line, join)
         self.line = np.roll(line, -k, axis=0)
         self.ref = replace(ref, waypoints_px=self.line, circle_params=None)
         self.launch = (float(self.line[0, 0]), float(self.line[0, 1]))   # where the lap starts, control coordinates
@@ -74,13 +81,17 @@ class BoardScene:
         k = 1.0 if self.view == "board" else self.scale / self.half if self.view == "middle" else self.scale
         self.launch_x = self.launch[0] if self.view == "board" else fx + (self.launch[0] - fx) * k  # on the floor
         self.place_px = tuple(float(v) for v in self.cam.to_picture([(self.launch_x, -5.0)], self.cam.distance - self.gap_ref)[0])
-        self.size = SilhouetteWidth()
+        self.size, self.span = SilhouetteWidth(), SpanWidth()
         for f in frames:
             self.size.learn(f)
+            self.span.learn(f)
         self.gap = GapEstimator(self.cam, self.gap_ref, float(cfg["drone"].get("size_const", 4500.0)))
+        # Lap version P2 holds the distance with its own observer and controller (depth_loop.py)
+        self.loop = GapLoop(self.cam, self.gap_ref, cfg) if str(cfg["controller"].get("gap_law", "pi")) == "model" else None
         self.gap_cm: Optional[float] = None
         self.gap_rate = 0.0
         self.size_px: Optional[float] = None
+        self.span_px: Optional[float] = None
         self.locked = False
         self._t_air = 0.0
 
@@ -106,6 +117,8 @@ class BoardScene:
     # -- measurements --------------------------------------------------------------------------------------------------
     def begin_takeoff(self) -> None:
         self.gap.reset()
+        if self.loop is not None:
+            self.loop.reset()
         self.locked, self._t_air = False, 0.0
         self.gap_cm, self.gap_rate = self.gap_ref, 0.0
 
@@ -117,10 +130,16 @@ class BoardScene:
 
     def observe(self, frame: np.ndarray, raw_px: Optional[Vec2], tof: Optional[float], dt: float, airborne: bool) -> None:
         """Once per camera frame while the drone flies; `tof` only when a new telemetry packet has arrived."""
-        self.fuse(self.size.measure(frame, raw_px), raw_px, tof, dt, airborne)
+        self.fuse(self.size.measure(frame, raw_px), raw_px, tof, dt, airborne, self.span.measure(frame, raw_px))
 
-    def fuse(self, size_px: Optional[float], raw_px: Optional[Vec2], tof: Optional[float], dt: float, airborne: bool) -> None:
-        self.size_px = size_px
+    def sent(self, rc: Tuple[int, int, int, int]) -> None:
+        """The command that was really sent with this frame."""
+        if self.loop is not None:
+            self.loop.mark_sent(rc[1])
+
+    def fuse(self, size_px: Optional[float], raw_px: Optional[Vec2], tof: Optional[float], dt: float, airborne: bool,
+             span_px: Optional[float] = None) -> None:
+        self.size_px, self.span_px = size_px, span_px
         if not airborne:
             return
         p = None if raw_px is None else tuple(float(v) for v in self.cam.to_plane([raw_px])[0])
@@ -128,6 +147,12 @@ class BoardScene:
             self._t_air += dt
             if p is not None and self._t_air > 1.2 and abs(p[0] * self.scale - self.launch_x) < 35.0:
                 self.gap.collect_reference(self.size_px, p, tof)
+                if self.loop is not None:     # the drone may already drift: follow it from the first moment
+                    self.loop.collect_reference(p, tof)
+                    self.gap_cm = self.loop.update(dt, self.span_px, p, None)
+            return
+        if self.loop is not None:
+            self.gap_cm, self.gap_rate = self.loop.update(dt, self.span_px, p, tof), self.loop.rate
             return
         self.gap_cm = self.gap.update(dt, self.size_px, p, tof)
         self.gap_rate = self.gap.rate
@@ -158,11 +183,14 @@ class BoardScene:
         """Both views of the drone and the distance sensors, for the log."""
         nan = math.nan
         out = dict(x_camera_cm=nan, y_camera_cm=nan, x_board_cm=nan, y_board_cm=nan, gap_cm=nan if self.gap_cm is None else self.gap_cm,
-                   gap_size_cm=self.gap.gap_size, gap_tof_cm=self.gap.gap_tof, size_px=nan if self.size_px is None else self.size_px)
+                   gap_size_cm=self.gap.gap_size, gap_tof_cm=(self.loop or self.gap).gap_tof, size_px=nan if self.size_px is None else self.size_px,
+                   span_px=nan if self.span_px is None else self.span_px, gap_span_cm=nan)
         if raw_px is not None:
             c = tuple(float(v) for v in self.cam.to_plane([raw_px])[0])
             b = self.cam.project(c, self.gap_ref if self.gap_cm is None else self.gap_cm)
             out.update(x_camera_cm=c[0], y_camera_cm=c[1], x_board_cm=b[0], y_board_cm=b[1])
+            if self.span_px is not None:
+                out["gap_span_cm"] = gap_from_span(self.cam, self.span_px, c)
         return out
 
 

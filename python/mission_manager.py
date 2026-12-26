@@ -142,6 +142,7 @@ class MissionManager:
         self.gap_ctl = GapController(cfg)  # distance from the board with integral action (used when the gap is measured)
         self.gap_cm: Optional[float] = None
         self.gap_rate_cm_s = 0.0
+        self.gap_loop: Any = None
         roll = cfg.get("tello_model", {}).get("x", {})  # pitch answers like roll
         self.wall_gain, self.wall_deadzone_rc = float(roll.get("gain", 1.85)), float(roll.get("deadzone_rc", 3.7))
 
@@ -423,6 +424,13 @@ class MissionManager:
 
     def _compute_depth_u_y(self) -> float:
         """Pitch RC (positive = toward the wall): keep the take-off plane, but never let the drone reach the wall."""
+        if self.gap_loop is not None:
+            pc = self.pc
+            if pc is None or not pc.awake:
+                return self.gap_loop.control(self._dt, 0.0, 0.0)
+            t1, at = min(pc.th + self.gap_loop.delay + 0.5 * self.gap_loop.lag, pc.ref.t_end), pc.ref.at
+            low = lambda t: at(t, pc.ref.dr, 0) > 15.0 and -at(t, pc.ref.r, 1) < 85.0     # to the right, close to the floor
+            return self.gap_loop.control(self._dt, pc.vel[0], float(at(t1, pc.ref.dr, 0)), low(t1) and not low(max(0.0, t1 - 0.9)))
         if self.gap_ctl.enabled and self.gap_cm is not None:
             v = self.pc.vel if self.pc is not None and self.pc.awake else (0.0, 0.0)  # y points down
             return self.gap_ctl.step(self.gap_cm, self.gap_rate_cm_s, self._dt, v[0], -v[1])
@@ -701,6 +709,7 @@ class MissionManager:
         wall_gap_px: Optional[float] = None,
         gap_cm: Optional[float] = None,
         gap_rate_cm_s: float = 0.0,
+        gap_loop: Any = None,
     ) -> Dict[str, Any]:
         """Advance state machine by dt and compute RC commands + telemetry.
 
@@ -708,8 +717,9 @@ class MissionManager:
         raw_px : unsmoothed centroid of this frame, None while coasting (predictive tracker does its own filtering)
         wall_gap_px : rows between the drone and its shadow on the wall, None = no shadow near the drone (wall far away)
         gap_cm : measured distance drone - board, None = not measured (then the width of the bounding box is used)
+        gap_loop : lap version P2, observer and controller of the distance (depth_loop.GapLoop)
         """
-        self.gap_cm, self.gap_rate_cm_s = gap_cm, float(gap_rate_cm_s)
+        self.gap_cm, self.gap_rate_cm_s, self.gap_loop = gap_cm, float(gap_rate_cm_s), gap_loop
         self.phase_elapsed_s += dt
         self._dt = float(dt)
         self._clock_s = float(t_now) if t_now is not None else self._clock_s + float(dt)
@@ -1303,6 +1313,6 @@ class MissionManager:
             "est_vz_cm_s": self._vz_est_cm_s,
             "slip_cm_s": slip,
             "guard": int(active and target_cm is not None and not should_land and emergency),
-            "gap_i_cm_s": self.gap_ctl.i,
+            "gap_i_cm_s": self.gap_ctl.i if self.gap_loop is None else -self.gap_loop.x[2],
             "dbg": dict(pc.dbg),
         }
