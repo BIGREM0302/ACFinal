@@ -105,6 +105,8 @@ class BoardScene:
         self.loop = GapLoop(self.cam, self.gap_ref, cfg) if str(cfg["controller"].get("gap_law", "pi")) == "model" else None
         self.gap_cm: Optional[float] = None
         self.gap_rate = 0.0
+        # P1 only records the width for the score, P2 stays as it flew, P3 corrects the brightness when the light has changed
+        self.span.relight = "auto" if self.loop is None or bool(cfg["controller"]["gap_loop"].get("relight", False)) else ""
         self.size_px: Optional[float] = None
         self.span_px: Optional[float] = None
         self.locked = False

@@ -1,7 +1,9 @@
-"""Width of the drone in the recorded video, for flights that were made before the program measured it itself (P2, 2026-12-26).
+"""Width of the drone measured again in the recorded video, with the brightness of every picture corrected.
 
-Writes span.csv into the folder of the flight; the score then uses the real distance from the board. No recorded file is changed.
-    python python/measure_width.py            all circle / square flights without this measurement
+Writes span.csv into the folder of the flight; the score then uses it instead of the width measured during the flight.
+No recorded file is changed.
+    python python/measure_width.py            all circle / square flights that do not have a span.csv yet
+    python python/measure_width.py --again    all of them
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ def measure(run: Path) -> str:
     if not frames:
         return f"{run.name}: 沒有影片，略過"
     gauge, (h, w) = SpanWidth(), frames[0].shape[:2]
+    gauge.relight = "always"
     gauge.learn(cv2.imdecode(np.fromfile(run / "bg.jpg", np.uint8), 1)[:h, :w])      # the video drops the last column of an odd width
     seen = [i for i in range(30, n, 12) if np.isfinite(d["px_x"][i])]
     if len(frames) < n or not seen:
@@ -65,9 +68,10 @@ def measure(run: Path) -> str:
 
 
 def main() -> None:
-    runs: List[Path] = [Path(p) for p in sys.argv[1:]] or [
-        q for q in score.flights() if (q / "info.json").exists() and (q / "raw.mp4").exists() and (q / "data.csv").exists() and not (q / "span.csv").exists()
-        and json.loads((q / "info.json").read_text(encoding="utf-8")).get("camera") and "span_px" not in (q / "data.csv").open(encoding="utf-8").readline()]
+    again = "--again" in sys.argv
+    runs: List[Path] = [Path(p) for p in sys.argv[1:] if p != "--again"] or [
+        q for q in score.flights() if (q / "info.json").exists() and (q / "raw.mp4").exists() and (q / "data.csv").exists()
+        and (again or not (q / "span.csv").exists()) and json.loads((q / "info.json").read_text(encoding="utf-8")).get("camera")]
     with ProcessPoolExecutor(8) as ex:
         for text in ex.map(measure, runs):
             print("  " + text)

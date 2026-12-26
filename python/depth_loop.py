@@ -29,8 +29,11 @@ class SpanWidth:
     nearer to the camera than 65 cm from the board is cut off there and seems to stay where it is."""
 
     HALF_W, HALF_H, UP, LEVEL = 75, 20, 4, 0.16
+    LIGHT, STEADY = 0.984, (0.955, 1.02)     # brightness against the learned background: usual value and range (57 of 58 flights)
 
     def __init__(self) -> None:
+        self.relight = ""     # "" as flown on 2026-12-26, "auto": corrected when the light has changed, "always": for the score
+        self._lights: Deque[float] = deque(maxlen=30)
         self.scale = 1.0      # the drone that the simulator draws is a little narrower than the real one
         self.bg: Optional[np.ndarray] = None
         self._acc: List[np.ndarray] = []
@@ -54,11 +57,30 @@ class SpanWidth:
         ea, eb = max(0, xa - 2), min(w, xb + 2)   # two more columns for the blur
         now = self._red(frame[ya - 1:yb + 1, ea:eb])[1:-1, xa - ea:xa - ea + xb - xa].astype(np.float32)
         b = self.bg[ya:yb, xa:xb]
+        if self.relight:
+            light = self._light(now, b, x - xa)
+            if self.relight == "auto":          # median of the last second: as long as the light is steady nothing is touched
+                self._lights.append(light)
+                light = float(np.median(self._lights))
+            if self.relight == "always" or not self.STEADY[0] <= light <= self.STEADY[1]:
+                now = now * (self.LIGHT / light)
+        return self._extent(now, b, x - xa)
+
+    def _light(self, now: np.ndarray, b: np.ndarray, at: int) -> float:
+        """How bright the camera shows the surroundings of the drone, 1 = as when the background was learned. When the automatic
+        exposure or the daylight makes the red track 13 % darker, all of it counts as drone (flight 174904: one second lost)."""
+        away = np.ones(b.shape, bool)
+        away[self.HALF_H - 14:self.HALF_H + 15, max(0, at - 40):at + 41] = False
+        away &= b > 25.0
+        return float(np.clip(np.median(now[away] / b[away]), 0.6, 1.6)) if away.sum() > 200 else 1.0
+
+    def _extent(self, now: np.ndarray, b: np.ndarray, at: int) -> Optional[float]:
+        """Width of the dark run through column `at` of the cut-out."""
         d = np.clip((b - now) / np.maximum(b, 60.0), 0.0, 1.0)
         d = cv2.resize(d, None, fx=self.UP, fy=1, interpolation=cv2.INTER_LINEAR)
         on = (np.partition(d, -2, axis=0)[-2:].mean(axis=0) > self.LEVEL).astype(np.uint8)[None]
         on = cv2.morphologyEx(on, cv2.MORPH_CLOSE, np.ones((1, 11), np.uint8))[0] > 0
-        c = (x - xa) * self.UP
+        c = at * self.UP
         core = on[max(0, c - 12):c + 13]
         if not core.any():
             return None

@@ -8,7 +8,7 @@
 
 1. **真飛機只能由人在現場起飛。** 不要自己執行任何 `LIVE`、`--live` 或 `warm_up.py`。測試都用模擬。
 2. **不要降低防墜保護**：`python/mission_manager.py` 的 `_apply_fall_arrest_guard`、`guard_margin_cm_s`、`guard_slip_cm_s`，以及各速度的 `descent_cm_s`（最多 44）。
-3. **12/25 實飛過的版本不能改**：第三關 L63、L65、L66、L67、L68，圓形、方形的 P1、P2（保守、安全、快速、極速）。要調就用「自訂」、P3 或開新版本（`profiles/lap_versions.yaml`）。
+3. **實飛過的版本不能改**：第三關 L63、L65～L68、L70，圓形、方形 P1、P2、P3 的每種速度。最終版是 **P3** 和 **L70**（`profiles/expected.yaml` 的 `recommended`）。要調就用「自訂」或開新版本（`profiles/lap_versions.yaml`）。
 4. **飛行中不能有人工介入**，第三關的綠光筆除外。不要加入飛行中的手動修正鍵。
 5. **紀錄檔不要刪、也不要推上 git**：`logs/`、`classmate/logs/`、`report_mode/logs/`。這個 repo 是公開的，不要放個資、密碼或助教的檔案。
 6. `*.bat`、`*.cmd` 必須是純 CRLF。`config.backup.yaml` 是現場備份，不要覆蓋。
@@ -31,7 +31,7 @@
 
 ```
 .venv\Scripts\python python\merge_benchmark.py --figures circle,square --speeds fast,ultra --views board --n 20
-.venv\Scripts\python classmate\laser\race_bench.py L67 L68 L69F MY -n 100 --pen-early
+.venv\Scripts\python classmate\laser\race_bench.py L68 L70F L70U MY -n 100 --pen-early
 ```
 
 - 第一個模擬圓形、方形，`--laps P1,P2,P3` 比較控制器版本，印出成績、RMSE、秒數、是否飛滿一圈。`--set controller.predictive.x.kp=2.3` 可以臨時換一個參數。
@@ -45,10 +45,10 @@
 | 調圓形、方形的速度或 PID | `profiles/my_lap.yaml`，選單 `S` 選「自訂」 |
 | 調第三關 | `profiles/my_laser.yaml`，選單 `C` 選「自訂」 |
 | 新增第三關版本（例如 L70） | `classmate/laser/race.py` 的 `PROFILES`、`classmate/python/field_profile.py` 的 `LASER_PROFILES`、`python/menu.py` 的 `VERSIONS` 和 `VERSION_TEXT`、`profiles/expected.yaml`、`classmate/tests/test_release.py` |
-| 選單的預期得分、推薦設定 | `profiles/expected.yaml` |
+| 選單的預期得分、最終版（`R` 鍵） | `profiles/expected.yaml` |
 | 某一台飛機的模型 | `profiles/drone1.yaml`、`profiles/drone2.yaml`，或選單 `9` → `M` 用最近的實飛更新 |
 
-改控制程式前後，要證明飛過的版本沒變：同樣的亂數種子，`race_bench.py L67 L68 -n 50` 的每個數字都要一樣。
+改控制程式前後，要證明飛過的版本沒變：同樣的亂數種子，`race_bench.py L67 L68 L70U -n 50` 的每個數字都要一樣。
 
 ## 程式在哪裡
 
@@ -65,8 +65,9 @@
 | `python/result_screen.py` | 圓形、方形降落後的成績畫面（按 `G` 關閉） |
 | `python/flight_report.py`、`control_theory.py` | 每趟的報告圖：時域規格、波德圖、根軌跡 |
 | `classmate/laser/race.py` | 第三關的流程和所有版本的參數（`PROFILES`） |
-| `classmate/laser/red_line.py` | L69 的紅色路段：借用圓形、方形的控制器 |
-| `classmate/laser/quick_start.py` | L69 起飛後 2.2 秒開始送指令 |
+| `classmate/laser/auto_align.py` | 第三關自動校正：從一張照片找出紅線、藍塊、黑塊，算出鏡頭的位置和角度 |
+| `classmate/laser/red_line.py` | L69～L71 的紅色路段：借用圓形、方形的控制器 |
+| `classmate/laser/quick_start.py` | L69～L71 起飛後 2.2 秒開始送指令 |
 | `classmate/laser/depth_axis.py` | 第三關的離板距離估計與控制 |
 | `classmate/laser/pad_edges.py`、`pad_control.py` | 用測距儀找平台、決定何時降落 |
 
@@ -118,6 +119,8 @@
 - 往下飛太快會突然失去升力（渦環），所以下降速度有上限，防墜保護會全力往上推。
 - 飛機在畫面上的寬度差 1 個像素，離板距離就差約 8 cm。
 - 一號機長時間懸停時失去升力過 4 次，所以報告的定點實驗每趟不超過 40 秒。
-- 二號機偶爾會斷線幾秒。
+- 二號機偶爾會斷線，飛機會維持最後的指令（12/26 有 2 趟因此中止）。
+- 剛換電池的第一趟，飛機可能一起飛就往鏡頭飄，所以一定要先按 `W` 暖機。
+- 相機自動曝光變暗 13 % 時，紅色底會被當成機身。P3 會先補償亮度再量（`SpanWidth.relight`）。
 - 用電池時筆電會變慢，控制從 30 Hz 掉到 20 Hz。
 - `python` 指令在有些電腦會開啟 Microsoft Store，請用 `.venv\Scripts\python`。

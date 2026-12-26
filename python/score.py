@@ -118,16 +118,22 @@ def real_path(run: Path, d: Dict[str, np.ndarray], cam: Dict[str, Any]) -> Optio
     """Projection onto the board with the distance that the width of the drone shows, smoothed over the whole flight.
 
     The controller has to use the distance it knows at that moment, and P1 underestimates large distances. Afterwards the
-    width of every picture is known: from data.csv, or from span.csv for older flights (measure_width.py)."""
-    gap = _table(run / "data.csv", ["gap_span_cm"])["gap_span_cm"]
-    if not np.isfinite(gap).any() and (run / "span.csv").exists():
-        gap = _table(run / "span.csv", ["gap_span_cm"])["gap_span_cm"]
-    if len(gap) != len(d["time_s"]) or np.isfinite(gap).mean() < 0.4:
+    width of every picture is known: from span.csv when the video was measured again (measure_width.py), else from data.csv."""
+    n = len(d["time_s"])
+    gap = _table(run / "span.csv", ["gap_span_cm"])["gap_span_cm"] if (run / "span.csv").exists() else np.zeros(0)
+    if len(gap) != n or not np.isfinite(gap).any():
+        gap = _table(run / "data.csv", ["gap_span_cm"])["gap_span_cm"]
+    if len(gap) != n or np.isfinite(gap).mean() < 0.4:
         return None
+    # A silhouette that was cut in two looks like a drone far behind the board: such pictures say nothing
+    gap = np.where((gap > -25.0) & (gap < 300.0), gap, math.nan)
+    gap = np.where(np.abs(gap - _smooth(gap, 31, 5, np.nanmedian)) < 45.0, gap, math.nan)
     gap = _smooth(_smooth(gap, 9, 3, np.nanmedian), 7, 2, np.nanmean)
     ok = np.isfinite(gap)
-    i = np.arange(len(gap))
-    near = np.abs(i[:, None] - i[ok][None]).min(1) <= 10        # bridge short holes only
+    if ok.sum() < 10:
+        return None
+    i = np.arange(n)
+    near = np.abs(i[:, None] - i[ok][None]).min(1) <= 24        # bridge holes of up to 1.6 s
     gap = np.where(near, np.interp(i, i[ok], gap[ok]), math.nan)
     k = (cam["distance_cm"] - gap) / cam["distance_cm"]
     fx, fy = cam["offset_x_cm"], -cam["height_cm"]

@@ -1,29 +1,35 @@
 # 選單的「預期得分」和 R 鍵（推薦設定）用的數字。
-# flown = 2026-12-25、26 實飛 (P1)，依助教規則、用影片量的真實距離估的：[最低, 最高, 趟數]。sim = 只有模擬。
+# 2026-12-25、26 實飛，依助教規則、用影片量的真實距離估的：[最低, 最高, 趟數]。sim = 模擬。
 # 新的飛行會自動記到 logs/scores.csv，選單會另外列出「這台電腦」的成績，這個檔案不用改。
 
-recommended:                       # 按 R 套用
-  circle: {speed: fast, view: board, lap: P1}
-  square: {speed: ultra, view: board, lap: P1}
-  other: {speed: safe, view: board, lap: P1}
-  laser: {laser: evening, pace: fast, view: board}
+recommended:                       # 最終版：按 R 套用，選單會標「最終版」
+  circle: {speed: fast, view: board, lap: P3}
+  square: {speed: ultra, view: board, lap: P3}
+  other: {speed: safe, view: board, lap: P3}
+  laser: {laser: auto, pace: ultra, view: board}
 
-laps:                              # 成績（滿分 100），評分修正「開」、助教用投影算
+laps:                              # P1 的成績（滿分 100），評分修正「開」、助教用投影算、飛滿一圈的趟次
   circle:
     conservative: {sim: 98}
-    safe: {drone1: [93.8, 93.8, 1]}
-    fast: {drone1: [95.3, 98.6, 3], drone2: [95.7, 98.1, 5]}
-    ultra: {drone1: [90.8, 97.5, 6], drone2: [76.5, 98.3, 4]}
+    safe: {drone1: [93.7, 93.7, 1]}
+    fast: {drone1: [95.3, 98.6, 4], drone2: [95.7, 98.8, 6]}
+    ultra: {drone1: [90.8, 97.3, 6], drone2: [89.5, 98.3, 3]}
   square:
     conservative: {sim: 98}
-    safe: {drone1: [96.1, 96.8, 2], drone2: [97.4, 97.9, 2]}
-    fast: {drone1: [97.6, 98.1, 4], drone2: [98.4, 98.4, 1]}
-    ultra: {drone1: [95.3, 98.7, 13], drone2: [95.9, 99.0, 6]}
+    safe: {drone1: [96.1, 96.7, 2], drone2: [97.3, 97.8, 2]}
+    fast: {drone1: [97.5, 98.1, 4], drone2: [98.4, 98.4, 1]}
+    ultra: {drone1: [95.3, 98.7, 14], drone2: [95.8, 99.0, 6]}
 
-laps_flown:                        # P2、P3 實飛，評分修正「開」、飛滿一圈的趟次：[最低, 最高, 趟數]
+laps_flown:                        # P2、P3 實飛，同樣的算法。二號機剛開機沒暖機的那趟也算在內（89.8）
   P2:
     square:
-      ultra: {drone1: [95.7, 98.6, 3], drone2: [98.0, 98.7, 2]}
+      ultra: {drone1: [96.6, 97.9, 3], drone2: [98.0, 98.7, 2]}
+  P3:
+    circle:
+      fast: {drone1: [96.5, 99.2, 3], drone2: [89.8, 98.7, 3]}
+      ultra: {drone1: [98.5, 98.5, 1], drone2: [98.5, 98.5, 1]}
+    square:
+      ultra: {drone1: [98.2, 98.8, 2]}
 
 laps_sim:                          # 同一個模擬裡 [P1, P2, P3] 的平均成績（48 趟，前後反應照 12/26 的錄影），對直角白線計分
   circle: {safe: [95.9, 98.7, 98.8], fast: [95.6, 98.6, 98.7], ultra: [95.0, 98.3, 98.1]}
@@ -43,9 +49,9 @@ laser:                             # 計分秒數，越小越好。done = 飛到
   next_safe: {sim: 13.2}
   next_fast: {sim: 11.8}
   next_ultra: {sim: 10.5}
-  auto_safe: {sim: 13.1}
-  auto_fast: {sim: 11.1}
-  auto_ultra: {sim: 10.0}
+  auto_safe: {sim: 13.1}           # L70，同學 12/26 16:46～17:00 的 11 趟
+  auto_fast: {drone1: {score: [11.9, 15.1], n: 3, done: 3, pad: 2}, drone2: {score: [11.2, 11.8], n: 2, done: 2, pad: 2}, sim: 11.1}
+  auto_ultra: {drone1: {score: [11.0, 14.8], n: 2, done: 2, pad: 1}, drone2: {score: [10.4, 12.3], n: 4, done: 4, pad: 4}, sim: 10.0}
   auto71_safe: {sim: 13.0}
   auto71_fast: {sim: 11.0}
   auto71_ultra: {sim: 9.8}
