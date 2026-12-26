@@ -124,6 +124,28 @@ class Course(SquareGeometry):
         self.view = "board"
         self.drawn_cm = self.board_cm       # distance at which the geometry above lies in the picture
 
+    def apply_camera_pose(self, pose, cfg, bg=None):
+        """Override nominal camera distance/height/offset with measured pose [cm] (used by L70 only)."""
+        g = cfg["geometry"]
+        self.board_cm = float(pose["camera_board"])
+        self.distance = self.nominal
+        self.foot = np.array([float(pose["camera_right"]), -float(pose["camera_height"])], float)
+        self.deck_depth = self.board_cm - g["platform_board"]
+        self.drawn_cm = self.board_cm
+        h, w = self.cam_shape
+        u0, u1 = 55, w - 55
+        depths = (self.nominal - 15, self.nominal)
+        self.light_limits = (
+            max(self.position([u0, v], d)[0] for v in (20, h - 30) for d in depths),
+            min(self.position([u1, v], d)[0] for v in (20, h - 30) for d in depths))
+        self.window = self._spot_window(g)
+        if bg is not None:
+            self.bg_green = bg[self.window][:, :, 1]
+            self.marker = locate_marker(self, bg, wide=True)
+            self.marker_check = {}
+            self.refined_marker = locate_marker(self, bg, dense=True, diagnostic=self.marker_check, wide=True)
+        self.auto_pose = dict(pose)
+
     def use_camera_view(self):
         """Fly so that the drone covers the line in the camera picture, instead of being straight in front of it.
 

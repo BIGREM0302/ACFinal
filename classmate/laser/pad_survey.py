@@ -128,6 +128,9 @@ def local_scale(cfg, course, bg, cal, marker):
 def build(cfg,cal,bg,frames,origin):
     c=Course(cfg,cal["calibration"],bg)
     m=c.refined_marker
+    if not m and cal["calibration"].get("camera_pose"):
+        c.apply_camera_pose(cal["calibration"]["camera_pose"],cfg,bg)
+        m=c.refined_marker
     if not m:
         raise ValueError("No H LOCK. Show the entire empty pad and repeat 2.")
     sensor=Sensor(cfg,c,bg)
@@ -248,7 +251,11 @@ def survey():
                 return
             if key==ord('b'):
                 bg=np.rint(np.mean([read() for _ in range(25)],axis=0)).astype('uint8')
-                m=Course(cfg,cal['calibration'],bg).refined_marker
+                c_tmp=Course(cfg,cal['calibration'],bg)
+                m=c_tmp.refined_marker
+                if not m and cal['calibration'].get('camera_pose'):
+                    c_tmp.apply_camera_pose(cal['calibration']['camera_pose'],cfg,bg)
+                    m=c_tmp.refined_marker
                 if not m:
                     print('H NOT FOUND. Clear pad and press B.')
                     bg=None

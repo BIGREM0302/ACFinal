@@ -14,15 +14,16 @@ class Marker:
     votes: int
 
 
-def locate(c, bg, *, dense=False, diagnostic=None):
+def locate(c, bg, *, dense=False, diagnostic=None, wide=False):
     # All coordinates belong to the cropped camera. Search only on the
     # platform, near its expected location. Ignore LEDs on the sides.
     info={} if diagnostic is None else diagnostic
     info.update(reason="H NOT VISIBLE | clear + B", votes=0)
     u0, v0 = c.pixels(c.D, c.deck_depth)
     scale = np.linalg.norm(c.pixels(c.D+[1,0], c.deck_depth)-[u0,v0])
-    x0, y0 = max(0, round(u0-34*scale)), max(0, round(v0-13*scale))
-    x1, y1 = round(u0+34*scale), round(v0+13*scale)
+    rx, ry = (48, 28) if wide else (34, 13)
+    x0, y0 = max(0, round(u0-rx*scale)), max(0, round(v0-ry*scale))
+    x1, y1 = round(u0+rx*scale), round(v0+ry*scale)
     patch = bg[y0:y1, x0:x1]
     if min(patch.shape[:2])<10:
         return None
@@ -31,6 +32,7 @@ def locate(c, bg, *, dense=False, diagnostic=None):
     # Background only. A small change of exposure in session 162610 left
     # three pads with only a single successful coarse threshold.
     levels = range(68,171,3) if dense else (80, 95, 110, 120, 134, 148, 164)
+    min_maj, max_maj = (11*scale, 32*scale) if wide else (15*scale, 25*scale)
     for threshold in levels:
         contours, tree = cv.findContours((gray<threshold).astype("uint8"),cv.RETR_TREE,cv.CHAIN_APPROX_NONE)
         candidates = []
@@ -39,7 +41,7 @@ def locate(c, bg, *, dense=False, diagnostic=None):
             if child<0 or len(outer)<26 or len(contours[child])<20:
                 continue
             (x,y),(minor,major),angle = cv.fitEllipse(outer)
-            if not (15*scale<major<25*scale and .14*major<minor<.43*major and abs(angle-90)<14):
+            if not (min_maj<major<max_maj and .14*major<minor<.43*major and abs(angle-90)<14):
                 continue
             area = math.pi*major*minor/4
             if not (.82 < cv.contourArea(outer)/area < 1.15 and
@@ -77,7 +79,11 @@ def locate(c, bg, *, dense=False, diagnostic=None):
     right = c.position(uv,depth)[0]
     info.update(uv=uv.tolist(),raw_shift_cm=float(shift),dx_cm=float(right-c.D[0]),
                 reason="H OUT OF RANGE | check 1+2")
-    if abs(shift)>17 or abs(right-c.D[0])>16:
+    if wide:
+        from_board = c.board_cm - depth
+        if not (30. <= from_board <= 115.) or abs(shift)>45 or abs(right-c.D[0])>30:
+            return None
+    elif abs(shift)>17 or abs(right-c.D[0])>16:
         return None
     info["reason"]="H LOCK"
     estimated = c.deck_depth+math.copysign(max(0.,abs(shift)-1.5),shift)

@@ -105,6 +105,24 @@ class TestGuidance(unittest.TestCase):
     def test_next_ultra_sim(self):
         video_loop("L69U")
 
+    def test_auto_safe_sim(self):
+        video_loop("L70S")
+
+    def test_auto_fast_sim(self):
+        video_loop("L70F")
+
+    def test_auto_ultra_sim(self):
+        video_loop("L70U")
+
+    def test_auto71_safe_sim(self):
+        video_loop("L71S")
+
+    def test_auto71_fast_sim(self):
+        video_loop("L71F")
+
+    def test_auto71_ultra_sim(self):
+        video_loop("L71U")
+
     def test_own_version_sim(self):
         """profiles/my_laser.yaml: what the team changed there has to fly the whole course too."""
         self.assertNotIsInstance(PROFILES["MY"],str,PROFILES["MY"])

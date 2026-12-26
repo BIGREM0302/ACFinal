@@ -10,7 +10,7 @@ from course import Course
 from depth_axis import DepthAxis, WideDepthAxis, size_at_nominal
 from landing_motion import LandingMotion
 from pad_control import PadControl
-from pad_edges import PadBelief, PadEdges
+from pad_edges import FrontEdgeBelief, PadBelief, PadEdges
 from red_line import RedLine
 from early_lap import EarlyLap
 from quick_start import QuickStart
@@ -78,6 +78,12 @@ class Profile:
     speed_C: tuple = (50., 36.)       # above C [cm/s]: distance to the board settled, not settled
     quick_start: bool = False         # commands from 2.2 s after the take-off on, whatever the height, see quick_start.py
     calm_land: bool = False           # stand still above the middle of the platform before LAND, less strict only after a while
+    # L70: use the camera pose (right, height, distance) decomposed from board calibration instead of hardcoded 0/110/430
+    auto_camera_pose: bool = False
+    strict_land_pos: bool = False     # also require actual position (not only velocity-predicted rest) within rest_cm
+    probe_front_edge: bool = False    # actively touch the near-camera edge with ToF in ALIGN, then return +14.5 cm
+    # L71: arc crown depression [cm] passed to RedLine (4.0 = L69/L70 legacy; 0.0 = follow true arc centreline)
+    arc_crown_cm: float = 4.0
 
 
 PROFILES = {"L63": Profile(), "L65": Profile(landing_y=True, quick_pad=True),
@@ -107,6 +113,22 @@ PROFILES["L69U"] = replace(PROFILES["L69F"], pace="ULTRA", descent_limit=70, sid
                            red_line=dict(cruise_vx_cm_s=78., climb_cm_s=64., descent_cm_s=30., accel_tangent_cm_s2=130.,
                                          accel_corner_cm_s2=130., finish_speed_cm_s=50., launch_speed_cm_s=80., path_smooth_cm=5.,
                                          rc_limits=dict(max_x=76, max_z_up=96, max_z_down=50)))
+# L70 = L69 (S / F / U) with automatic camera pose + active near-camera front-edge probe + calm landing
+# L70F / L70U also speed up the laser-guided B->C segment horizontally and near C (vertical descent kept <= 70 RC).
+PROFILES["L70S"] = replace(PROFILES["L69S"], auto_camera_pose=True, pad_slide_cm=0.5, land_speed=4.5,
+                           strict_land_pos=True, probe_front_edge=True, align_max_s=13.5)
+PROFILES["L70F"] = replace(PROFILES["L69F"], auto_camera_pose=True, pad_slide_cm=0.5, land_speed=4.5,
+                           strict_land_pos=True, probe_front_edge=True, align_max_s=13.5,
+                           light_limits=(68, 62), light_speed=(98., 64.), side_rate=72., side_limit=70,
+                           descent_limit=68, speed_C=(68., 52.), preview=72., guide_kp_scale=2.0, corner_lead_cm=16.)
+PROFILES["L70U"] = replace(PROFILES["L69U"], auto_camera_pose=True, pad_slide_cm=0.5, land_speed=4.5,
+                           strict_land_pos=True, probe_front_edge=True, align_max_s=13.5,
+                           light_limits=(74, 66), light_speed=(105., 68.), side_rate=76., side_limit=70,
+                           descent_limit=70, speed_C=(72., 56.), preview=76., guide_kp_scale=2.2, corner_lead_cm=18.)
+# L71 = L70 with the 4 cm downward arc depression removed (fixes inside-arc red-line clips)
+PROFILES["L71S"] = replace(PROFILES["L70S"], arc_crown_cm=0.0)
+PROFILES["L71F"] = replace(PROFILES["L70F"], arc_crown_cm=0.0)
+PROFILES["L71U"] = replace(PROFILES["L70U"], arc_crown_cm=0.0)
 MY_FILE = Path(__file__).resolve().parents[2]/"profiles"/"my_laser.yaml"
 
 
@@ -340,22 +362,25 @@ class Race:
             self.D[0]=self.marker.right_cm
             self.deck_depth=self.marker.depth_cm
         if self.tune.drone_cm:
-            # The depth of H from the picture assumes a camera height of 110 cm; 25 cm more shift it by 15 cm.
-            # Use the measured place (65 cm from the board) and move H along its ray.
-            if self.marker:
-                self.D[0]=c.foot[0]+(self.D[0]-c.foot[0])*c.deck_depth/self.deck_depth
-            self.deck_depth=c.deck_depth
+            if not (self.tune.auto_camera_pose and self.marker):
+                # L68/L69 assume camera_height=110 cm: keep 65 cm from the board and move H along its ray.
+                # L70 has the true camera pose, so marker.depth_cm gives the real 3D platform depth.
+                if self.marker:
+                    self.D[0]=c.foot[0]+(self.D[0]-c.foot[0])*c.deck_depth/self.deck_depth
+                self.deck_depth=c.deck_depth
         self.deck_ref=self.nominal_width*(c.deck_depth/self.deck_depth)
         self.pad=PadControl(self)
         if self.tune.drone_cm:
-            self.pad.scale=size_at_nominal(c,self.tune.drone_cm,self.deck_ref)
+            nom_px=size_at_nominal(c,self.tune.drone_cm,self.deck_ref)
+            self.pad.scale=nom_px*(c.nominal/self.deck_depth) if self.tune.auto_camera_pose else nom_px
         self.landing_motion=LandingMotion()
         self.axis=(WideDepthAxis if self.tune.wide_depth else DepthAxis)(self,cfg)
         self.edges=None
         two=str(cfg["project"].get("session_id") or "").endswith("drone2")
         self.depth_push=self.tune.depth_push[two] if self.tune.depth_push else ()
         if self.tune.careful_land:
-            self.edges=(PadBelief(c.deck_half,self.tune.pad_offset_cm[two],self.tune.pad_slide_cm,self.tune.pad_sigma_cm)
+            belief = FrontEdgeBelief if self.tune.probe_front_edge else PadBelief
+            self.edges=(belief(c.deck_half,self.tune.pad_offset_cm[two],self.tune.pad_slide_cm,self.tune.pad_sigma_cm)
                         if self.tune.steady_land else PadEdges(c.deck_half))
         self.low=False          # L67: the platform was seen, go down to the last hover
         self.link_lost_s=0.     # L67: no news from the drone during ALIGN
@@ -367,7 +392,7 @@ class Race:
             # of 25 Dec show 60 cm/s. Used until the end of LEFT, the other legs keep their tuned model.
             self.axes[0].minus=1.3
         self.align_max=self.tune.align_max_s or self.limits["max_align_time_s"]
-        self.line=RedLine(c,two,self.tune.red_line) if self.tune.red_line else None
+        self.line=RedLine(c,two,self.tune.red_line,crown_cm=self.tune.arc_crown_cm) if self.tune.red_line else None
         self.pass_B=self.line is not None       # the planned line goes on straight through B
         self.deck_ref=self.axis.scale
 
@@ -500,7 +525,9 @@ class Race:
             self.goal=self.D-[0,self.tune.low_height]
             if self.tune.steady_land:
                 e=self.edges
-                if e.over and e.over_s>.2 and abs(self.axis.y-e.aim)<10.:
+                if getattr(e,"probing",False):
+                    self.low=False      # hold safe hover height while actively probing the front edge
+                elif e.over and e.over_s>.2 and abs(self.axis.y-e.aim)<10.:
                     self.low=True
                 elif e.over is False:
                     self.low=False      # beside it: go up again, or the ground effect of the edge lifts the drone
@@ -538,14 +565,18 @@ class Race:
         """Distance from the board, its speed and the range finder all agree. Less strict when it takes long."""
         log=self.pad.log
         steady=self.tune.steady_land
+        if getattr(self.edges,"probing",False):
+            return False
         if log.axis_target is None or self.edges.over is False or (self.edges.over and self.edges.over_s<self.tune.dwell_s):
             return False
         if steady and not self.edges.over:
             return False
         late=bool(t-self.events["ALIGN"]>(7. if self.tune.calm_land else 4.) and self.edges.over)
         # Where it will come to rest, not where it is: the platform leaves only 7 cm on each side of the guards
-        rest=self.axis.y-log.axis_target+(.55 if steady else .35)*log.axis_speed
-        return abs(rest)<self.tune.rest_cm[late] and abs(log.axis_speed)<self.tune.land_speed
+        err=self.axis.y-log.axis_target
+        rest=err+(.55 if steady else .35)*log.axis_speed
+        pos_ok=(not self.tune.strict_land_pos) or abs(err)<self.tune.rest_cm[late]
+        return pos_ok and abs(rest)<self.tune.rest_cm[late] and abs(log.axis_speed)<self.tune.land_speed
 
     @property
     def on_line(self):
