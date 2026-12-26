@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -31,6 +32,7 @@ import matplotlib  # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.patheffects import withStroke  # noqa: E402
+from matplotlib.text import Text  # noqa: E402
 
 import control_theory as ct  # noqa: E402
 from path_controller import AxisModel  # noqa: E402
@@ -50,7 +52,22 @@ plt.rcParams.update({
     "axes.labelsize": 14, "xtick.labelsize": 13, "ytick.labelsize": 13, "legend.fontsize": 13, "legend.frameon": False, "lines.linewidth": 2.6,
     "axes.edgecolor": MUTED, "axes.labelcolor": INK, "xtick.color": MUTED, "ytick.color": MUTED, "text.color": INK, "axes.titlecolor": INK,
     "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8, "axes.axisbelow": True,
-    "savefig.dpi": 220, "figure.dpi": 100, "legend.handlelength": 1.8})
+    "savefig.dpi": 220, "figure.dpi": 100, "legend.handlelength": 1.8, "mathtext.default": "regular"})
+
+# Kp, ωn, tr ... are written plainly in the code and drawn with a subscript everywhere (labels, titles, legends, ticks)
+SYMBOL = re.compile(r"(?<![A-Za-z_])(?:(K)([pidvw])|(ω)([nc])|(M)(p)|(t)([rsp])|(e)(ss))(?![A-Za-z0-9_])")
+_plain_text = Text.set_text
+
+
+def _with_subscripts(self: Text, s: Any) -> None:
+    if isinstance(s, str) and "$" not in s:
+        s, n = SYMBOL.subn(lambda m: "${}_{{{}}}$".format(*[g for g in m.groups() if g]), s)
+        if n:                                  # the Chinese font has no glyph for these two, and mathtext does not look further
+            s = s.replace("−", r"$\mathrm{-}$").replace("≥", r"$\mathrm{\geq}$")
+    _plain_text(self, s)
+
+
+Text.set_text = _with_subscripts
 
 
 # ---------------------------------------------------------------- data
@@ -139,7 +156,7 @@ def step_panel(ax: Any, axis: str, q: Dict[str, Any], title: str, ymax: float) -
     m = mean_sd([r["M_p_pct"] for r in rows])
     ax.set(xlim=(0, t_end), ylim=(-12, ymax), yticks=(0, 50, 100, 150) if ymax > 160 else (0, 50, 100))
     ax.set_title(title, fontsize=14, pad=22)
-    ax.text(0.5, 1.03, f"超越量 實測 {m[0]:.0f} %，模型 {ct.step_specs(tm, ym, size)['M_p_pct']:.0f} %", transform=ax.transAxes, ha="center", va="bottom", fontsize=12)
+    ax.text(0.5, 1.03, f"Overshoot 實測 {m[0]:.0f} %，模型 {ct.step_specs(tm, ym, size)['M_p_pct']:.0f} %", transform=ax.transAxes, ha="center", va="bottom", fontsize=12)
 
 
 def step_grid(name: str, sets: Dict[str, List[Tuple[str, Dict[str, Any]]]], ymax: float = 200.0) -> None:
@@ -206,7 +223,7 @@ def fig_specs() -> None:
     ax.text(0.5 * ts, -52, "安定時間 $t_s$（之後都在 ±5 % 內）", ha="center", **big)
     ax.plot([ts, ts], [-52, 95], color=MUTED, lw=1.1, ls=":")
     ax.annotate("", (tp, 100), (tp, y[k]), arrowprops=arrow)
-    ax.text(tp + 0.1, y[k] + 5, "超越量 $M_p$", color=TRACK, fontsize=14, fontweight="bold", va="bottom", ha="center")
+    ax.text(tp + 0.1, y[k] + 5, "Overshoot $M_p$", color=TRACK, fontsize=14, fontweight="bold", va="bottom", ha="center")
     ax.text(4.9, 108, "目標 ±5 %", ha="right", color=MUTED)
     ax.annotate("穩態誤差 $e_{ss}$", (4.62, y[-15]), (4.25, 62), ha="right", color=TRACK, fontsize=14, fontweight="bold", arrowprops={"arrowstyle": "-|>", "color": TRACK, "lw": 1.8})
     ax.set(xlim=(0, 4.95), ylim=(-62, 140), yticks=(0, 50, 100), xlabel="時間（s）", ylabel="位置（%）")
@@ -625,7 +642,7 @@ def fig_kd_poles() -> None:
     for q in tests("A2", "x"):
         v = mean_sd([r_["M_p_pct"] for r_ in hover("x", exp=("A1", "A2", "A7"), kp=0.9, ki=0.0, kd=q["kd"], pred=None)])
         a.errorbar(q["kd"], v[0], v[1], fmt="o", ms=11, color=MEAS, mec="white", mew=1.2, elinewidth=2, capsize=4, label="實測（平均 ± 標準差）" if q["kd"] == 0 else None, zorder=5)
-    a.set(xlim=(-0.03, 0.9), ylim=(-3, 68), xlabel="Kd（水平，Kp = 0.9）", ylabel="超越量（%）", title="公式在 Kd ≥ 0.5 時完全失準")
+    a.set(xlim=(-0.03, 0.9), ylim=(-3, 68), xlabel="Kd（水平，Kp = 0.9）", ylabel="Overshoot（%）", title="公式在 Kd ≥ 0.5 時完全失準")
     a.legend(loc="upper right")
     ratio = np.array(real) / np.array(pair)
     b.axhspan(0, 4, color="#fbe9ea", lw=0)
@@ -707,7 +724,7 @@ def gain_scan(axis: str = "x") -> Tuple[np.ndarray, np.ndarray, Dict[str, np.nda
 
 
 def fig_gain_map() -> None:
-    """增益掃描：Kp、Kd 與超越量的關係，標出實飛點和合理範圍"""
+    """增益掃描：Kp、Kd 與 overshoot 的關係，標出實飛點和合理範圍"""
     from matplotlib.colors import LinearSegmentedColormap
 
     kp, kd, z = gain_scan("x")
@@ -728,7 +745,7 @@ def fig_gain_map() -> None:
     for p, d, v in seen:
         ax.plot(p, d, "o", ms=12, color="#ffb000", mec=INK, mew=1.4, clip_on=False, zorder=6)
         ax.annotate(f"{v:.0f}", (p, d), ({0.6: -8, 0.66: 10}.get(p, 0), 11), textcoords="offset points", ha="center", fontsize=14, fontweight="bold", path_effects=HALO, zorder=7)
-    ax.set(xlabel="Kp（RC/cm）", ylabel="Kd（RC·s/cm）", title="超越量（%）：底色 = 模型，黃點 = 實測", xlim=(kp[0], 2.0), ylim=(0, 1.2))
+    ax.set(xlabel="Kp（RC/cm）", ylabel="Kd（RC·s/cm）", title="Overshoot（%）：底色 = 模型，黃點 = 實測", xlim=(kp[0], 2.0), ylim=(0, 1.2))
     ax.grid(False)
     j, i = np.meshgrid(kp, kd)
     bx = fig.add_axes((0.565, 0.0, 0.41, 1.02), projection="3d", computed_zorder=False)
@@ -741,7 +758,7 @@ def fig_gain_map() -> None:
     bx.set_box_aspect((1.25, 1, 0.85), zoom=0.95)
     bx.set_xlabel("Kp", labelpad=2)
     bx.set_ylabel("Kd", labelpad=2)
-    bx.set_title("超越量（%）", y=0.93)
+    bx.set_title("Overshoot（%）", y=0.93)
     bx.set(xticks=(0.5, 1, 1.5, 2), yticks=(0, 0.4, 0.8, 1.2), zticks=(0, 25, 50, 75), zlim=(0, 82))
     bx.tick_params(labelsize=12, pad=0)
     save(fig, "gain_map")
@@ -800,12 +817,12 @@ def fig_trends() -> None:
     k2 = np.linspace(0, 0.65, 14)
     axs[1][2].plot(k2, smooth(np.array(model(k2, lambda v: {"kp": 0.9, "ki": v, "kd": 0.5}, "M_p_pct")), 3), color=MODEL)
     dots(axs[1][2], [(k, v) for k, v in groups.items() if k in (0.0, 0.15)], "M_p_pct")
-    axs[0][0].set(title="Kp 變大", ylabel="超越量（%）", ylim=(-4, 95))
+    axs[0][0].set(title="Kp 變大", ylabel="Overshoot（%）", ylim=(-4, 95))
     axs[1][0].set(xlabel="Kp（只用 P）", ylabel="上升時間（s）", ylim=(0, 2.9))
-    axs[0][1].set(title="Kd 變大", ylabel="超越量（%）", ylim=(-4, 95))
+    axs[0][1].set(title="Kd 變大", ylabel="Overshoot（%）", ylim=(-4, 95))
     axs[1][1].set(xlabel="Kd（Kp = 0.9）", ylabel="上升時間（s）", ylim=(0, 2.9))
     axs[0][2].set(title="Ki 變大", ylabel="擾動下的誤差（cm）", ylim=(0, 9))
-    axs[1][2].set(xlabel="Ki（Kp = 0.9，Kd = 0.5）", ylabel="超越量（%）", ylim=(-4, 95))
+    axs[1][2].set(xlabel="Ki（Kp = 0.9，Kd = 0.5）", ylabel="Overshoot（%）", ylim=(-4, 95))
     axs[0][0].plot([], [], "o", ms=11, color=MEAS, label="實測")
     axs[0][0].plot([], [], color=MODEL, label="模型")
     axs[0][0].legend(loc="upper left")
@@ -1164,6 +1181,69 @@ def fig_gap() -> None:
     save(fig, "gap")
 
 
+def fig_gap_control() -> None:
+    """離板距離怎麼控制：P3 飛圓形一圈的距離估計、事後量測與前後搖桿"""
+    from flight_report import Flight
+
+    r = min((q for q in real_laps("circle", "fast", "P3")), key=lambda q: q["rmse"])
+    f = Flight(folder(r), real=True)
+    air = f.air & (f.t > 2.3)
+    t = f.t[air]
+    fig, (ax, bx) = plt.subplots(2, 1, figsize=(6.6, 4.9), sharex=True, gridspec_kw={"height_ratios": (1.5, 1)})
+    ax.axhline(65, color=INK, lw=1.4, ls=(0, (4, 3)))
+    ax.plot(t, f["gap_span_cm"][air], ".", ms=3.5, color="#b4bcc5", label="機身寬度的讀數")
+    ax.plot(t, f["gap_cm"][air], color=MODEL, label="程式的估計")
+    ax.plot(t, f.gap[air], color=MEAS, lw=1.8, label="事後用影片量的")
+    ax.set(ylabel="離板距離（cm）", ylim=(5, 150))
+    ax.text(9.2, 67, "目標 65 cm", va="bottom", fontsize=12.5, path_effects=HALO)
+    ax.legend(loc="upper left", ncol=3, fontsize=12, columnspacing=1.0, handletextpad=0.5)
+    u = f["rc_b"][air]
+    bx.axhline(0, color=INK, lw=1)
+    bx.fill_between(t, u, 0, where=u > 0, color=MODEL, alpha=0.55, lw=0, step="mid")
+    bx.fill_between(t, u, 0, where=u < 0, color=MEAS, alpha=0.55, lw=0, step="mid")
+    bx.set(xlabel="起飛後的時間（s）", ylabel="前後搖桿（RC）", ylim=(-50, 36), xlim=(t[0], t[-1]))
+    bx.text(t[-1], 33, "往板子推", ha="right", va="top", fontsize=12.5, path_effects=HALO)
+    bx.text(t[-1], -47, "往鏡頭拉", ha="right", va="bottom", fontsize=12.5, path_effects=HALO)
+    fig.align_ylabels()
+    fig.tight_layout(h_pad=0.5)
+    save(fig, "gap_control")
+
+
+def fig_landing_probe() -> None:
+    """第三關降落：先用測距儀找到平台前緣，再回到中央，停穩才降"""
+    run = next(Path(r["folder"]) for r in results()["races"] if r["run"].startswith("20261226_165440"))
+    with (run / "data.csv").open(encoding="utf-8", newline="") as h:
+        rows = [q for q in csv.DictReader(h) if q["phase"] in ("GUIDE", "ALIGN")]
+    get = lambda k: np.array([float(q[k]) if q[k] not in ("", None) else nan for q in rows])
+    t, y, aim, deck = get("race_s"), get("axis_y"), get("axis_target"), get("pad_surface_cm")
+    t = t - t[[q["phase"] for q in rows].index("ALIGN")]
+    on = t > -0.6
+    t, y, aim, deck = t[on], y[on], aim[on], deck[on]
+    edge = int(np.nanargmin(np.where(t < 5, aim, nan)))
+    fig, (ax, bx) = plt.subplots(2, 1, figsize=(6.6, 4.9), sharex=True, gridspec_kw={"height_ratios": (1.55, 1)})
+    ax.axhspan(-15, 15, color="#2b2f36", alpha=0.13, lw=0)
+    ax.text(t[edge] + 0.12, 13, "平台（寬 30 cm）", va="top", fontsize=12.5)
+    ax.plot(t, aim, color=MODEL, ls=(0, (5, 2)), label="目標")
+    ax.plot(t, y, color=MEAS, label="飛機的位置")
+    ax.set(ylabel="離平台中心（cm）\n＋：靠板子", ylim=(-42, 38), xlim=(t[0], t[-1] + 0.45))
+    ax.legend(loc="upper right", ncol=2, fontsize=12.5)
+    bx.plot(t, deck, ".", ms=5, color=SIM)
+    bx.set(xlabel="開始對準平台後的時間（s）", ylabel="下方表面高度\n（cm）", ylim=(-13, 36))
+    for v, name in ((20, "平台 20 cm"), (0, "地面 0 cm")):
+        bx.axhline(v, color=MUTED, lw=1, ls=(0, (4, 3)))
+        bx.text(t[0] + 0.06, v + 1.2, name, fontsize=12, color=MUTED, va="bottom", path_effects=HALO)
+    for a in (ax, bx):
+        a.axvline(t[edge], color=TRACK, lw=1.4)
+        a.axvline(t[-1], color=INK, lw=1.4)
+    ax.annotate("① 往鏡頭退", (1.35, -9), fontsize=12.5, path_effects=HALO)
+    bx.annotate("② 高度掉下來＝平台前緣", (t[edge] + 0.12, 24), fontsize=12.5, color=TRACK, path_effects=HALO)
+    ax.annotate("③ 往前回到中央", (4.5, -33), fontsize=12.5, path_effects=HALO)
+    ax.annotate("④ 停穩，降落", (t[-1] - 0.1, 3), ha="right", fontsize=12.5, path_effects=HALO)
+    fig.align_ylabels()
+    fig.tight_layout(h_pad=0.5)
+    save(fig, "landing_probe")
+
+
 def fig_gap_delay() -> None:
     """離板距離迴路：鑑別前後方向的延遲，以及延遲估錯時的響應"""
     d = json.loads((OUT / "distance.json").read_text(encoding="utf-8"))
@@ -1278,13 +1358,13 @@ def fig_static() -> None:
 
 
 def fig_parity() -> None:
-    """每一組增益：實測、沒有擾動的模型、完整模擬的超越量與上升時間"""
+    """每一組增益：實測、沒有擾動的模型、完整模擬的 overshoot 與上升時間"""
     fig, axs = plt.subplots(1, 2, figsize=(8.0, 4.6))
     sets: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     for q in results()["theory"]["tests"]:
         if q["exp"] in ("A1", "A2", "A7"):
             sets.setdefault((q["axis"], q["kp"], q["ki"], q["kd"], q["pred"]), q)
-    for ax, key, lim, title in zip(axs, ("M_p_pct", "t_r_s"), ((-5, 92), (0, 3.0)), ("超越量（%）", "上升時間（s）")):
+    for ax, key, lim, title in zip(axs, ("M_p_pct", "t_r_s"), ((-5, 92), (0, 3.0)), ("Overshoot（%）", "上升時間（s）")):
         ax.plot(lim, lim, color=INK, lw=1.3, ls=(0, (4, 3)))
         diff: Dict[str, List[float]] = {"model": [], "sim": []}
         for (a, kp, ki, kd, pred), q in sets.items():
@@ -1328,7 +1408,7 @@ def loop_row(name: str, exp: str, axis: str, titles: Sequence[str], said: Callab
         t, y = ct.simulate_step(config(), models(), gains, axis, size, t_end, test=q)
         ax.plot(t, 100 * y / size, color=MODEL, lw=2.8, ls=(0, (5, 2)))
         ax.set(xlim=(0, t_end), ylim=(-12, 160), xlabel="時間（s）")
-        ax.set_title(title, fontsize=14, pad=22)
+        ax.set_title(title, fontsize=14, pad=26)
         ax.text(0.5, 1.03, ("實測 " if real else "模擬 ") + said(q, rows if real else sim, y), transform=ax.transAxes, ha="center", va="bottom", fontsize=12)
     axs[0].set_ylabel(f"{'水平' if axis == 'x' else '垂直'} {size:.0f} cm\n位置（%）", fontsize=13)
     if flown:
