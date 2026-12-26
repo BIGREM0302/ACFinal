@@ -1,10 +1,12 @@
 """Numbers for the report: every experiment of report_mode/logs, the same tests in the simulation, and the theory.
 
     python report_mode/collect.py            real flights + theory (about 20 s)
-    python report_mode/collect.py --sim      also fly every test in the simulation again (about 2 min)
+    python report_mode/collect.py --sim      also fly every test in the simulation again (about 3 min)
+    python report_mode/collect.py --third FOLDER     also use third-course flights from this folder (logs of a teammate)
 
 Writes report_mode/output/results.json (read by figures.py), tables.xlsx and the plain text files data/*.txt.
 Nothing is read off a picture: rise time, overshoot, settling time, poles, gain and phase are all computed here.
+Laps are measured as they are scored: distance from the board out of the video, white line with its real corners.
 """
 from __future__ import annotations
 
@@ -13,10 +15,13 @@ import csv
 import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -36,6 +41,7 @@ SPECS = ("t_r_s", "t_p_s", "M_p_pct", "t_s_s")
 STEPS, SIGNALS = ("A1", "A2", "A7", "A8", "A9"), ("A3", "A4", "A5", "A6")
 FIT_FROM = {"x": 0.9, "z": 0.45}     # the damped sine is fitted from here on [s after the jump]: first the delay and the limits act
 WINDOWS_OPEN = ("20261225_212407", "20261225_212508", "20261225_212733", "20261225_212826", "20261225_212910", "20261225_212954")     # written down by hand
+THIRD = ("L66", "L67", "L68", "L70F", "L70U")          # versions of the third course in the simulation
 nan = math.nan
 
 
@@ -155,8 +161,8 @@ def hover_flight(job: Tuple[str, str, List[Dict[str, str]]]) -> List[Dict[str, A
 
 def lap_record(run: Path, name: str = "") -> Optional[Dict[str, Any]]:
     """RMSE, time and grade as the teaching assistants compute them, plus what only our own record can show."""
-    f = Flight(run)
-    g = score.lap_flight(run, measured=False)
+    f = Flight(run, real=True)
+    g = score.lap_flight(run)
     if g is None:
         return None
     view = "camera" if f.info.get("view") == "camera" else "board"
@@ -164,7 +170,8 @@ def lap_record(run: Path, name: str = "") -> Optional[Dict[str, Any]]:
     tr = f.track & np.isfinite(f.p[view][:, 0])
     late = lambda k: np.interp(f.t, (f.t + f.models[k].delay_s)[np.isfinite(f[f"{k}_ref"])], f[f"{k}_ref"][np.isfinite(f[f"{k}_ref"])])
     has_ref = "x_ref" in f.col and np.isfinite(f["x_ref"][tr]).any()         # not in the records of the two older programs
-    lag = np.hypot(late("x") - f.p[view][:, 0], late("z") - f.p[view][:, 1])[tr] if has_ref else np.array([nan])
+    # Behind the moving target: with the position that the controller knew
+    lag = np.hypot(late("x") - f[f"x_{view}_cm"], late("z") - f[f"y_{view}_cm"])[tr] if has_ref else np.array([nan])
     r = response(f, view)
     q = r["specs"]
     # Across the line: while joining (Tello's own climb, then our controller) and during the lap, where it comes from cutting the corners
@@ -173,7 +180,17 @@ def lap_record(run: Path, name: str = "") -> Optional[Dict[str, Any]]:
     seen = np.diff(r["c"])[1:].max(initial=0.0) < 0.5               # otherwise the camera found the drone too late: no rise time
     q["t_r_s"] = q["t_r_s"] if seen else nan
     rc = lambda k: np.abs(np.diff(f[k][tr])).sum() / max(1e-3, f.t[tr][-1] - f.t[tr][0])
+    gap = f.gap[(f.t >= s["start_s"]) & (f.t <= s["stop_s"])] if f.gap is not None else np.array([nan])
+    gap = gap[np.isfinite(gap)] if np.isfinite(gap).any() else np.array([nan])
+    # What the controller itself saw: its own position against the line that it followed. Only this shows the control in the plane;
+    # the difference to the real path is the error of the distance that it believed in
+    own = score.lap_flight(run, measured=False)
+    known = np.column_stack([f[f"x_{view}_cm"], f[f"y_{view}_cm"]])
+    lap = (f.t >= s["start_s"]) & (f.t <= s["stop_s"])
     return {"exp": name, "run": run.name, "drone": f.info["drone"], "figure": f.info["figure"], "speed": f.info["speed"], "view": view,
+            "version": {"classmate": "V0", "claude": "V0"}.get(f.info.get("old_version"), f.info.get("lap_version") or "P1"), "exact": bool(g["exact"]),
+            "rmse_own": own[view]["rmse_cm"] if own and own[view] else nan, "projection": float(np.sqrt(np.nanmean(((f.p[view] - known)[lap] ** 2).sum(1)))),
+            "gap_rms": float(np.sqrt(np.mean((gap - 65.0) ** 2))), "gap_min": float(gap.min()), "gap_max": float(gap.max()),
             "experiment": f.info.get("experiment", "full"), "battery": f.info.get("battery_start"), "finished": s["finished"], "rmse": s["rmse_cm"],
             "time": s["time_s"], "grade": s["grade"], "max": s["max_cm"], "mean": s["mean_cm"], "lag": float(np.sqrt(np.nanmean(lag**2))) if has_ref else nan,
             "within_5": path_stats(f.e[view][tr]).get("within_5cm_pct"), "busy": float(rc("rc_a") + rc("rc_c")),
@@ -187,7 +204,7 @@ def race_record(run: Path) -> Optional[Dict[str, Any]]:
     if g is None:
         return None
     b, s = g["board"], json.loads((run / "summary.json").read_text(encoding="utf-8"))
-    out = {"run": run.name, "drone": g["drone"][-1:], "version": g["setting"], "reason": s.get("reason"), "clock": g["board"]["score"], "to_b": b["b_s"], "to_c": b["c_s"],
+    out = {"run": run.name, "folder": str(run.resolve()), "drone": g["drone"][-1:], "version": g["setting"], "reason": s.get("reason"), "clock": g["board"]["score"], "to_b": b["b_s"], "to_c": b["c_s"],
            "left_red": b["left_red"], "black": b["black"], "platform": b["platform"], "red_rmse": b["red_rmse"], "windows_open": run.name[:15] in WINDOWS_OPEN}
     land = s.get("land_request_s")
     if land is None or b["c_s"] is None:
@@ -253,7 +270,7 @@ def sim_hover(job: Tuple[str, int, int, List[int]]) -> List[Dict[str, Any]]:
 
     name, seed, drone, pick = job
     spec = {"experiment": name, **HOVER[name], "tests": [HOVER[name]["tests"][i] for i in pick]}
-    r = mb.simulate(dict(figure="square", speed="safe", view="board", drone=drone, seed=seed, mission=_Recorder(spec), t_max=90.0, set=frozen_settings()))
+    r = mb.simulate(dict(figure="square", speed="safe", view="board", drone=drone, seed=seed, mission=_Recorder(spec), t_max=90.0, set=frozen_settings(), depth="video"))
     if r["crashed"]:
         return []
     a = np.array(r["mission"].record, float)
@@ -279,9 +296,32 @@ def sim_hover(job: Tuple[str, int, int, List[int]]) -> List[Dict[str, Any]]:
 
 
 def sim_lap(job: Dict[str, Any]) -> Dict[str, Any]:
+    """One simulated lap with the same scoring and the same specifications as a real one."""
     import merge_benchmark as mb
+    from flight_report import deviation
+    from mission_manager import MissionPhase
 
-    return {"tag": job["tag"], **{k: v for k, v in mb.fly(job).items()}}
+    r = mb.simulate(job)
+    out = {"tag": job["tag"], "seed": job["seed"], **mb.measure(job, r)}
+    a, t = r["rows"], r["rows"][:, 0]
+    if job.get("keep"):          # course of a few flights for the figures and the video: time since SPACE, position, distance from the board
+        out["course"] = {"t": np.round(t, 3).tolist(), "x": np.round(a[:, 2], 2).tolist(), "y": np.round(a[:, 3], 2).tolist(), "gap": np.round(a[:, 6], 2).tolist(),
+                         "track": (a[:, 1] == int(MissionPhase.TRACKING)).tolist()}
+    if r["crashed"] or not out["g_fin"]:
+        return out
+    p = a[:, 2:4]
+    e = deviation(p, np.asarray(r["white"], float))
+    own = score.score_lap(t, a[:, 15], a[:, 16], np.asarray(r["line"], float))
+    g = score.score_lap(t, p[:, 0], p[:, 1], np.asarray(r["white"], float))
+    lap = (t >= g["start_s"]) & (t <= g["stop_s"])
+    out.update(rmse_own=own["rmse_cm"] if own else nan, projection=float(np.sqrt(np.nanmean(((a[:, 15:17] - p)[lap] ** 2).sum(1)))))
+    phase = np.array([MissionPhase(int(v)).name for v in a[:, 1]])
+    f = SimpleNamespace(e={"board": e}, t=t, phase=phase, info={"launch": {"board": r["scene"].launch_x}}, p={"board": p}, line=np.asarray(r["white"], float))
+    q = response(f, "board")
+    track = t[phase == "TRACKING"]
+    over = lambda part: 100.0 * max(0.0, float(q["c"][part].max()) - 1.0) if part.any() else nan
+    out.update({k: q["specs"][k] for k in ("t_r_s", "t_s_s", "e_ss_cm")}, Mp_entry_pct=over(q["t"] < track[0]), Mp_lap_pct=over(q["t"] >= track[0]))
+    return out
 
 
 def pieces(name: str) -> List[List[int]]:
@@ -302,30 +342,47 @@ def pieces(name: str) -> List[List[int]]:
 def simulations(n: int, workers: int) -> Dict[str, Any]:
     fixed = frozen_settings()
     names = {"B0": "", "B1": "no_ff", "B2": "no_pred", "B3": "kp_low", "B4": "no_kd", "B5": "no_ki", "B6": "kp_high"}
-    base = dict(figure="square", speed="safe", view="board", drone=1)
-    laps = [dict(base, tag=f"lap/{k}", experiment=e, seed=s, set=fixed) for k, e in names.items() for s in range(2 * n)]
-    # Speed against accuracy: all cruise speeds between slow and faster than flown
+    base = dict(figure="square", speed="safe", view="board", drone=1, depth="video")       # "video": forward / backward motion as measured
+    final = dict(base, lap="P3", speed="ultra")
+    laps = [dict(base, tag=f"lap/{k}", lap="P1", experiment=e, seed=s, set=fixed) for k, e in names.items() for s in range(2 * n)]
+    # The three versions as they were flown, both drones
+    for v in ("P1", "P2", "P3"):
+        for fig in ("circle", "square"):
+            for sp in ("safe", "fast", "ultra"):
+                laps += [dict(base, tag=f"version/{v}/{fig}/{sp}/drone{1 + s % 2}", lap=v, figure=fig, speed=sp, seed=s, drone=1 + s % 2,
+                              keep=s < 12 and (fig, sp) in (("circle", "fast"), ("square", "ultra"))) for s in range(2 * n)]
+    # Speed against accuracy with the final version, down to a speed that nobody flew
     for fig in ("circle", "square"):
-        for sp in ("conservative", "safe", "fast", "ultra"):
-            laps += [dict(base, tag=f"speed/{fig}/{sp}", figure=fig, speed=sp, seed=s) for s in range(n)]
+        laps += [dict(final, tag=f"speed/{fig}/conservative", figure=fig, speed="conservative", seed=s) for s in range(n)]
     # Additional delay of the camera picture or of the network, with and without the compensation
     for extra in (0.0, 0.05, 0.10, 0.15, 0.20):
         for e in ("", "no_pred"):
-            laps += [dict(base, tag=f"delay/{int(1000 * extra)}/{e or 'full'}", speed="fast", experiment=e, seed=s, extra_delay=extra) for s in range(n)]
+            laps += [dict(final, tag=f"delay/{int(1000 * extra)}/{e or 'full'}", experiment=e, seed=s, extra_delay=extra) for s in range(n)]
     for gain in (0.6, 0.8, 1.0, 1.25, 1.5):
-        laps += [dict(base, tag=f"gain/{gain}", speed="fast", seed=s, gain=gain) for s in range(n)]
+        laps += [dict(final, tag=f"gain/{gain}", seed=s, gain=gain) for s in range(n)]
     hover = [(name, s, 1, p) for name in ("A1", "A2", "A3", "A4", "A7", "A8", "A9") for p in pieces(name) for s in range(n)]
     t0 = time.time()
     with ProcessPoolExecutor(workers) as ex:
         a = ex.map(sim_hover, hover, chunksize=2)
         b = ex.map(sim_lap_changed, laps, chunksize=4)
         out = {"hover": [q for r in a for q in r], "laps": list(b)}
-    print(f"  {len(hover)} hover flights and {len(laps)} laps simulated in {time.time() - t0:.0f} s")
+    out["third"] = sim_third(4 * n, workers)
+    print(f"  {len(hover)} hover flights, {len(laps)} laps and {len(out['third'])} flights of the third course simulated in {time.time() - t0:.0f} s")
     return out
 
 
+def sim_third(n: int, workers: int) -> List[Dict[str, Any]]:
+    """Third course with the real program of every version. Its modules have the same names as ours: a process of its own.
+    The pointer starts about 1 s before the drone is at B, as in the real flights of all versions."""
+    with tempfile.TemporaryDirectory() as d:
+        file = Path(d) / "third.json"
+        subprocess.run([sys.executable, "-B", str(HERE.parent / "classmate" / "laser" / "race_bench.py"), *THIRD, "-n", str(n), "--pen-early", "--json", str(file)],
+                       check=True, stdout=subprocess.DEVNULL)
+        return json.loads(file.read_text(encoding="utf-8"))
+
+
 def sim_lap_changed(job: Dict[str, Any]) -> Dict[str, Any]:
-    """A lap with the take-off of the evening of 2026-12-25, and with a drone that may differ from the model of the controller."""
+    """A lap with a drone that may differ from the model of the controller."""
     import merge_benchmark as mb
     from dataclasses import replace
 
@@ -333,10 +390,7 @@ def sim_lap_changed(job: Dict[str, Any]) -> Dict[str, Any]:
 
     def changed(rng: np.random.Generator, *a: Any) -> Any:
         p = keep(rng, *a)
-        top = float(np.clip(rng.normal(88.0, 11.0), 66.0, 113.0))      # 23 flights: 85 +- 11 cm high after 2.3 s
-        # 4 of 5 flights obey at once and are at 122, 143 cm after 3.5, 4.0 s; the others (new battery) about 1 s later
-        wake = 2.30 + float(rng.uniform(0.0, 0.1)) if rng.random() < 0.8 else float(rng.uniform(3.0, 3.8))
-        return replace(p, taux=p.taux + extra, tauz=p.tauz + extra, kx=p.kx * gain, kz=p.kz * gain, hover_top=top, hover_end=top - 6.0, t_wake=wake, z_soft_s=0.2)
+        return replace(p, taux=p.taux + extra, tauz=p.tauz + extra, kx=p.kx * gain, kz=p.kz * gain)
 
     mb.board_params = changed
     try:
@@ -435,6 +489,7 @@ def main() -> None:
     ap.add_argument("--sim", action="store_true", help="repeat the simulations")
     ap.add_argument("--n", type=int, default=24, help="simulated flights per case")
     ap.add_argument("--workers", type=int, default=max(1, min(12, (os.cpu_count() or 4) - 4)))
+    ap.add_argument("--third", nargs="*", default=[], metavar="FOLDER", help="more folders with flights of the third course")
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
     if not (LOGS / "collected.csv").exists():
@@ -447,7 +502,7 @@ def main() -> None:
             jobs.setdefault((r["experiment"], r["run"]), []).append(r)
     laps = [(LOGS / r["experiment"] / r["run"], r["experiment"]) for r in rows if not r["test_no_first"]]
     normal = [(p, "") for p in sorted((HERE.parent / "logs").glob("*_live")) if (p / "info.json").exists() and (p / "data.csv").exists()]
-    third = [(p, "race") for p in sorted((HERE.parent / "classmate" / "logs").glob("*_live")) if (p / "summary.json").exists() and (p / "data.csv").exists()]
+    third = [(p, "race") for d in (HERE.parent / "classmate" / "logs", *a.third) for p in sorted(Path(d).glob("*_live")) if (p / "summary.json").exists() and (p / "data.csv").exists()]
     with ProcessPoolExecutor(a.workers) as ex:
         hover = [q for r in ex.map(hover_flight, [(k[0], k[1], v) for k, v in jobs.items()]) for q in r]
         flown = [r for r in ex.map(_lap_job, laps + normal, chunksize=2) if r]
@@ -468,7 +523,9 @@ def main() -> None:
         "theory": out["theory"]["tests"], "disturbance": only("A3"), "ramp": only("A4"),
         "frequency": [{**{k: r[k] for k in ("exp", "axis", "w", "run")}, "G_dB": 20 * math.log10(r["G"][0]), "G_deg": r["G"][1], "T_dB": 20 * math.log10(r["T"][0]), "T_deg": r["T"][1]}
                       for r in hover if r["exp"] in ("A5", "A6")],
-        "laps": flown, "third_course": races, "laps_simulated": group([r for r in out["sim"]["laps"]], ("tag",), ("g_rmse", "g_time", "grade", "g_fin", "crash"))})
+        "laps": flown, "third_course": [{k: v for k, v in r.items() if k != "folder"} for r in races],     # the workbook is handed in: no paths of this computer
+        "laps_simulated": group(out["sim"]["laps"], ("tag",), ("g_rmse", "g_time", "grade", "g_fin", "crash", "gap_rms", "t_r_s", "t_s_s", "Mp_entry_pct", "Mp_lap_pct", "e_ss_cm")),
+        "third_simulated": group(out["sim"]["third"], ("code",), ("score", "t_B", "t_C", "exits", "black", "pad", "land", "rms"))})
     print(f"  {len(hover)} test records, {len(flown)} laps, {len(races)} flights of the third course -> {OUT}")
 
 

@@ -114,12 +114,11 @@ def _table(file: Path, names: List[str]) -> Dict[str, np.ndarray]:
     return {n: np.array(v) for n, v in zip(names, out)}
 
 
-def real_path(run: Path, d: Dict[str, np.ndarray], cam: Dict[str, Any]) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Projection onto the board with the distance that the width of the drone shows, smoothed over the whole flight.
+def measured_gap(run: Path, n: int) -> Optional[np.ndarray]:
+    """Distance from the board [cm] that the width of the drone shows, smoothed over the whole flight; n = pictures of the flight.
 
     The controller has to use the distance it knows at that moment, and P1 underestimates large distances. Afterwards the
     width of every picture is known: from span.csv when the video was measured again (measure_width.py), else from data.csv."""
-    n = len(d["time_s"])
     gap = _table(run / "span.csv", ["gap_span_cm"])["gap_span_cm"] if (run / "span.csv").exists() else np.zeros(0)
     if len(gap) != n or not np.isfinite(gap).any():
         gap = _table(run / "data.csv", ["gap_span_cm"])["gap_span_cm"]
@@ -134,10 +133,24 @@ def real_path(run: Path, d: Dict[str, np.ndarray], cam: Dict[str, Any]) -> Optio
         return None
     i = np.arange(n)
     near = np.abs(i[:, None] - i[ok][None]).min(1) <= 24        # bridge holes of up to 1.6 s
-    gap = np.where(near, np.interp(i, i[ok], gap[ok]), math.nan)
+    return np.where(near, np.interp(i, i[ok], gap[ok]), math.nan)
+
+
+def real_path(run: Path, d: Dict[str, np.ndarray], cam: Dict[str, Any]) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Projection onto the board with the measured distance."""
+    gap = measured_gap(run, len(d["time_s"]))
+    if gap is None:
+        return None
     k = (cam["distance_cm"] - gap) / cam["distance_cm"]
     fx, fy = cam["offset_x_cm"], -cam["height_cm"]
     return fx + (d["x_camera_cm"] - fx) * k, fy + (d["y_camera_cm"] - fy) * k
+
+
+def scored_line(info: Dict[str, Any]) -> Any:
+    """The white line with its real corners [cm]. `line_cm` of a flight is what the drone followed (P1, P2: rounded corners)."""
+    from scene import white_line
+    ideal = white_line(str(info.get("figure")))
+    return info.get("white_cm") or (info.get("line_cm") if ideal is None else ideal.tolist())
 
 
 def lap_flight(run: Path, measured: bool = True) -> Optional[Dict[str, Any]]:
@@ -145,11 +158,7 @@ def lap_flight(run: Path, measured: bool = True) -> Optional[Dict[str, Any]]:
 
     measured=False: with the distance the program believed in during the flight (all numbers of the report of 2026-12-26)."""
     info = json.loads((run / "info.json").read_text(encoding="utf-8"))
-    line = info.get("line_cm")                 # what the drone followed; its corners are rounded
-    if measured and line:                      # the score counts from the white line itself, with its real corners
-        from scene import white_line
-        ideal = white_line(str(info.get("figure")))
-        line = info.get("white_cm") or (line if ideal is None else ideal.tolist())
+    line = scored_line(info) if measured and info.get("line_cm") else info.get("line_cm")
     if not line or info.get("kind", "lap") not in ("lap", "tracking"):
         return None
     d = _table(run / "data.csv", ["time_s", "x_board_cm", "y_board_cm", "x_camera_cm", "y_camera_cm"])

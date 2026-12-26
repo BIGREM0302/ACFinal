@@ -70,7 +70,8 @@ def deviation(p: np.ndarray, line: np.ndarray) -> np.ndarray:
 
 
 class Flight:
-    def __init__(self, run: Path):
+    def __init__(self, run: Path, real: bool = False):
+        """real=True: as the score sees it, with the distance measured in the video and the white line with its real corners."""
         self.run, self.out = run, run / "report"
         self.cfg = yaml.safe_load((run / "config.yaml").read_text(encoding="utf-8"))
         self.info: Dict[str, Any] = json.loads((run / "info.json").read_text(encoding="utf-8")) if (run / "info.json").exists() else {}
@@ -82,6 +83,15 @@ class Flight:
         self.line = np.array(self.info["line_cm"], float)
         self.view = "camera" if self.info.get("view", "board") == "camera" else "board"   # "middle": shown as "board"
         self.p = {v: np.column_stack([self.col[f"x_{v}_cm"], self.col[f"y_{v}_cm"]]) for v in ("board", "camera")}
+        self.gap: Optional[np.ndarray] = None          # measured distance from the board
+        if real and self.info.get("camera"):
+            import score
+
+            self.gap = score.measured_gap(run, len(self.t))
+            path = score.real_path(run, self.col, self.info["camera"])
+            if path is not None:
+                self.p["board"] = np.column_stack(path)
+            self.line = np.array(score.scored_line(self.info), float)
         self.e = {v: deviation(self.p[v], self.line) for v in self.p}
         self.track = self.phase == "TRACKING"
         self.air = ~np.isin(self.phase, ("TAKEOFF", "LANDED"))
@@ -551,7 +561,7 @@ def write_tables(f: Flight, specs: Dict[str, Any]) -> None:
 def make(run: Path, quiet: bool = False) -> Optional[Dict[str, Any]]:
     """All report files of one flight; a figure that fails never stops the others."""
     t0 = time.perf_counter()
-    f = Flight(run)
+    f = Flight(run, real=True)      # same path and same white line as the score on the result screen
     f.out.mkdir(exist_ok=True)
     clean = lambda d: {k: (None if isinstance(v, float) and not math.isfinite(v) else round(float(v), 3) if isinstance(v, (float, np.floating)) else v) for k, v in d.items()}
     trk = f.t[f.track]

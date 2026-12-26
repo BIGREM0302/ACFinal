@@ -49,13 +49,15 @@ def controller(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict[st
 
 
 def program_loop(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict[str, Dict[str, float]], axis: str,
-                 n: int = 900, periods: int = 2) -> Tuple[np.ndarray, np.ndarray]:
-    """L(jw) of the control law of the program: a multi-sine is added to the plant input of the simulated closed loop."""
+                 n: int = 900, periods: int = 2, flown: Optional[Dict[str, AxisModel]] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """L(jw) of the control law of the program: a multi-sine is added to the plant input of the simulated closed loop.
+
+    flown: models of the drone that is really in the air, when it is not the one the controller was set up for."""
     pc = controller(cfg, models, gains, True)
     m, obs, g, i = (pc.mx, pc.ox, pc.gx, 0) if axis == "x" else (pc.mz, pc.oz, pc.gz, 1)
     obs.cmds.clear()
     obs.reset(0.0, 0.0)
-    real = AxisObserver(m, 1.0, 1.0)
+    real = AxisObserver(replace(flown[axis], deadzone_rc=0.0, height_slope=0.0) if flown else m, 1.0, 1.0)
     bins = np.unique(np.round(np.geomspace(1, 0.4 * n, 50)).astype(int))
     phase = np.random.default_rng(0).uniform(0.0, 2.0 * np.pi, len(bins))
     probe = np.cos(2.0 * np.pi * np.outer(np.arange(n), bins) / n + phase).sum(1)

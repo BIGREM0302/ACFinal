@@ -148,7 +148,10 @@ def simulate(opt: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> Dict
 
 
 def fly(opt: Dict[str, Any]) -> Dict[str, float]:
-    r = simulate(opt)
+    return measure(opt, simulate(opt))
+
+
+def measure(opt: Dict[str, Any], r: Dict[str, Any]) -> Dict[str, float]:
     a = r["rows"]
     done = not r["crashed"] and a[-1, 0] < opt.get("t_max", 60.0) - 1.0
     col = (2, 3) if opt["view"] == "board" else (4, 5)

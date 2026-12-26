@@ -96,6 +96,12 @@ def mean_sd(v: Sequence[Any]) -> Tuple[float, float, int]:
     return (float(x.mean()) if len(x) else nan, float(x.std(ddof=1)) if len(x) > 1 else 0.0, len(x))
 
 
+def version_laps(version: str, figure: str, speed: str, key: str, drone: str = "") -> np.ndarray:
+    """Simulated flights of one version (both drones, or one of them)."""
+    head = f"version/{version}/{figure}/{speed}/{drone}"
+    return np.array([num(r.get(key)) for r in results()["sim"]["laps"] if r["tag"].startswith(head) and r["g_fin"]], float)
+
+
 def sim_laps(tag: str, key: str) -> np.ndarray:
     return np.array([num(r[key]) for r in results()["sim"]["laps"] if r["tag"] == tag and r["g_fin"]], float)
 
@@ -390,7 +396,7 @@ def fig_delay() -> None:
         for q, w in ((0, y[0]), (4, y[4])):
             b.annotate(f"{w:.1f}", (x[q], w), (0, -20 if (tag, q) == ("full", 0) else 10), textcoords="offset points", ha="center", fontsize=13)
         b.annotate(label, (x[3], y[3]), (8, -20) if tag == "full" else (-10, 12), textcoords="offset points", ha="left" if tag == "full" else "right", fontsize=14, fontweight="bold")
-    b.set(xlim=(-8, 212), ylim=(0, 12.5), xticks=x, xlabel="比模型多出來的延遲（ms）", ylabel="一圈的 RMSE（cm）", title="模擬：方形快速，每點 24 趟")
+    b.set(xlim=(-8, 212), ylim=(0, 12.5), xticks=x, xlabel="比模型多出來的延遲（ms）", ylabel="一圈的 RMSE（cm）", title="模擬：方形極速（P3），每點 24 趟")
     fig.tight_layout(w_pad=2.5)
     save(fig, "delay")
 
@@ -614,24 +620,36 @@ def folder(r: Dict[str, Any]) -> Path:
     return (HERE / "logs" / r["exp"] if r["exp"] else ROOT / "logs") / r["run"]
 
 
-def lap_figure(name: str, figure: str, speed: Tuple[str, ...]) -> None:
+FINAL = {"version": "P3", "view": "board", "experiment": "full"}
+DRONE = {"drone1": MEAS, "drone2": "#6a4ce2"}
+
+
+def lap_figure(name: str, figure: str) -> None:
     from flight_report import Flight
 
-    rows = sorted(laps(figure=figure, speed=speed, view="board", experiment="full", finished=True, drone="drone1"), key=lambda r: r["rmse"])
-    f = Flight(folder(rows[0]))
+    rows = sorted(laps(figure=figure, finished=True, **FINAL), key=lambda r: r["rmse"])
+    cold = [r for r in rows if r["rmse"] > 7.0]                          # first flight after a battery change
+    usual = [r for r in rows if r["rmse"] <= 7.0]
+    if figure == "square":                                              # the two flights with the other way of scoring: same controller
+        usual += laps(figure=figure, finished=True, version="P3", view="camera", experiment="full")
+    f = Flight(folder(rows[0]), real=True)
     line = np.vstack([f.line, f.line[:1]])
     fig = plt.figure(figsize=(12.1, 5.15))
     ax = fig.add_axes((0.055, 0.12, 0.40, 0.80))
     scale = 0.80 * 5.15 * 72 / 214.0                                    # points per cm: the red track is 20 cm wide
     ring = np.vstack([f.line, f.line[:4]])
-    ax.plot(ring[:, 0], -ring[:, 1], color="#efb0b3", lw=20 * scale, solid_joinstyle="round", solid_capstyle="butt", zorder=1)
+    ax.plot(ring[:, 0], -ring[:, 1], color="#efb0b3", lw=20 * scale, solid_joinstyle="round" if figure == "circle" else "miter", solid_capstyle="butt", zorder=1)
     ax.plot(line[:, 0], -line[:, 1], color="white", lw=4.5, zorder=2, solid_joinstyle="miter")
     ax.plot(line[:, 0], -line[:, 1], color=INK, lw=1.6, ls=(0, (4, 3)), zorder=3, label="理想白線")
-    for n, r in enumerate(rows[1:]):
-        g = Flight(folder(r))
-        ax.plot(g.p["board"][g.track, 0], -g.p["board"][g.track, 1], color="#8fbdf2", lw=1.5, zorder=4, label="其他趟" if not n else None)
+    for n, r in enumerate(usual[1:]):
+        g = Flight(folder(r), real=True)
+        v = "camera" if r["view"] == "camera" else "board"
+        ax.plot(g.p[v][g.track, 0], -g.p[v][g.track, 1], color="#8fbdf2", lw=1.5, zorder=4, label="其他趟" if not n else None)
+    for r in cold:
+        g = Flight(folder(r), real=True)
+        ax.plot(g.p["board"][g.track, 0], -g.p["board"][g.track, 1], color="#f2a600", lw=1.6, ls=(0, (3, 1.4)), zorder=4, label="剛換電池的一趟")
     ax.plot(f.p["board"][f.track, 0], -f.p["board"][f.track, 1], color=MEAS, lw=2.8, zorder=5, label="最好的一趟")
-    ax.set(xlim=(-107, 107), ylim=(26, 240), xlabel="水平位置（cm）", ylabel="高度（cm）", title=f"實際軌跡（{len(rows)} 趟）", xticks=(-100, -50, 0, 50, 100), yticks=(50, 100, 150, 200))
+    ax.set(xlim=(-107, 107), ylim=(26, 240), xlabel="水平位置（cm）", ylabel="高度（cm）", title=f"實際軌跡（{len(usual) + len(cold)} 趟）", xticks=(-100, -50, 0, 50, 100), yticks=(50, 100, 150, 200))
     ax.set_aspect("equal")
     ax.legend(loc="center", fontsize=13.5)
     tr = f.track
@@ -650,30 +668,30 @@ def lap_figure(name: str, figure: str, speed: Tuple[str, ...]) -> None:
     c.axhspan(-2, 2, color="#e6f5ef", lw=0)
     c.axhline(0, color=INK, lw=1.2)
     c.plot(t, e, color=MEAS, lw=2.2)
-    c.set(xlabel="開始循跡後的時間（s）", ylabel="離白線（cm）", xlim=(0, t[-1]), ylim=(-11, 11), yticks=(-10, -5, 0, 5, 10))
-    c.text(0.985, 0.95, f"RMSE {rows[0]['rmse']:.2f} cm，{rows[0]['time']:.1f} 秒", transform=c.transAxes, ha="right", va="top", fontsize=15, fontweight="bold", path_effects=HALO)
+    c.set(xlabel="開始循跡後的時間（s）", ylabel="離白線（cm）", xlim=(0, t[-1]), ylim=(-12, 12), yticks=(-10, -5, 0, 5, 10))
+    c.text(0.985, 0.95, f"RMSE {rows[0]['rmse']:.1f} cm，{rows[0]['time']:.1f} 秒", transform=c.transAxes, ha="right", va="top", fontsize=15, fontweight="bold", path_effects=HALO)
     c.text(0.985, 0.04, "綠帶：±2 cm（滿分）", transform=c.transAxes, ha="right", va="bottom", fontsize=12.5, color="#007a5e", path_effects=HALO)
     save(fig, name)
 
 
 def fig_circle() -> None:
-    """圓形：實際軌跡與白線、位置對時間、誤差"""
-    lap_figure("circle", "circle", ("fast", "ultra"))
+    """圓形：最終版 P3 的實際軌跡與白線、位置對時間、誤差"""
+    lap_figure("circle", "circle")
 
 
 def fig_square() -> None:
-    """方形：實際軌跡與白線、位置對時間、誤差"""
-    lap_figure("square", "square", ("fast",))
+    """方形：最終版 P3 的實際軌跡與白線、位置對時間、誤差"""
+    lap_figure("square", "square")
 
 
 CASES = [("B0", "完整版"), ("B1", "拿掉前饋"), ("B2", "拿掉延遲補償"), ("B3", "Kp 減半"), ("B4", "拿掉 Kd"), ("B5", "拿掉 Ki"), ("B6", "Kp 1.4 倍")]
 
 
 def fig_ablation() -> None:
-    """B0～B6：拿掉一個元件，一圈的 RMSE、時間和落後"""
+    """B0～B6：拿掉一個元件，控制器看到的誤差、一圈的時間和落後"""
     fig, axs = plt.subplots(1, 3, figsize=(12.1, 4.9), sharey=True, gridspec_kw={"width_ratios": (1.15, 1.15, 1)})
     y = {k: len(CASES) - 1 - n for n, (k, _) in enumerate(CASES)}
-    for ax, key, sim, title in zip(axs, ("rmse", "time", "lag"), ("g_rmse", "g_time", ""), ("誤差 RMSE（cm）", "一圈時間（s）", "落後目標點（cm）")):
+    for ax, key, sim, title in zip(axs, ("rmse_own", "time", "lag"), ("rmse_own", "g_time", ""), ("平面內的誤差 RMSE（cm）", "一圈時間（s）", "落後目標點（cm）")):
         for k, _ in CASES:
             v = [num(r[key]) for r in laps(exp=k, finished=True)]
             up = 0.13 if sim else 0.0
@@ -701,28 +719,28 @@ def fig_ablation() -> None:
 
 
 def fig_speed() -> None:
-    """速度與精確度的取捨，加上等分數線"""
+    """速度與精確度的取捨，加上等分數線：P1 和最終版 P3"""
     from score import lap_grade
 
     fig, ax = plt.subplots(figsize=(7.9, 5.2))
-    t, e = np.linspace(6, 30, 241), np.linspace(1, 6.2, 209)
-    ax.contour(t, e, np.array([[lap_grade(b, a)["grade"] for a in t] for b in e]), levels=[94, 95, 96, 97, 98, 99], colors="#c3c8ce", linewidths=1.4)
-    for g in range(94, 99):                                     # where the line of this grade crosses 25.5 s
-        ax.text(25.5, 15 - 13 * ((g - 75) * 4 - 30 * (60 - 25.5) / 45) / 70, f"{g} 分", color=MUTED, fontsize=13, ha="center", va="center", bbox={"fc": "white", "ec": "none", "pad": 2})
+    t, e = np.linspace(6, 28, 221), np.linspace(1, 7.2, 249)
+    ax.contour(t, e, np.array([[lap_grade(b, a)["grade"] for a in t] for b in e]), levels=[93, 94, 95, 96, 97, 98, 99], colors="#c3c8ce", linewidths=1.4)
+    for g in range(93, 99):                                     # where the line of this grade crosses 24 s
+        ax.text(24.0, 15 - 13 * ((g - 75) * 4 - 30 * (60 - 24.0) / 45) / 70, f"{g} 分", color=MUTED, fontsize=13, ha="center", va="center", bbox={"fc": "white", "ec": "none", "pad": 2})
     ax.fill_between([6, 15], 1, 2, color="#e6f5ef", lw=0)
-    ax.text(6.3, 1.12, "100 分", color="#007a5e", fontsize=15, fontweight="bold")
+    ax.text(6.3, 1.15, "100 分", color="#007a5e", fontsize=15, fontweight="bold")
     for fig_, mark, name in (("circle", "o", "圓形"), ("square", "s", "方形")):
-        m = [(mean_sd(sim_laps(f"speed/{fig_}/{s}", "g_time"))[0], mean_sd(sim_laps(f"speed/{fig_}/{s}", "g_rmse"))[0]) for s in ("conservative", "safe", "fast", "ultra")]
-        ax.plot(*zip(*m), color=SIM, lw=2.4, marker=mark, ms=9, mec="white", mew=1.2, label=f"{name}：模擬四種速度")
-        for drone, face in (("drone1", MEAS), ("drone2", "white")):
-            q = laps(figure=fig_, speed=("safe", "fast", "ultra"), view="board", experiment="full", finished=True, drone=drone)
-            ax.plot([r["time"] for r in q], [r["rmse"] for r in q], mark, ms=10, color=face, mec=MEAS if face == "white" else "white", mew=2 if face == "white" else 1.2, zorder=5,
-                    label=f"{name}：實飛{'一' if drone == 'drone1' else '二'}號機")
-    ax.set(xlim=(6, 28), ylim=(1, 6.2), xlabel="一圈時間（s）", ylabel="RMSE（cm）")
+        m = [(mean_sd(version_laps("P3", fig_, s, "g_time") if s != "conservative" else sim_laps(f"speed/{fig_}/{s}", "g_time"))[0],
+              mean_sd(version_laps("P3", fig_, s, "g_rmse") if s != "conservative" else sim_laps(f"speed/{fig_}/{s}", "g_rmse"))[0]) for s in ("conservative", "safe", "fast", "ultra")]
+        ax.plot(*zip(*m), color=SIM, lw=2.4, marker=mark, ms=9, mec="white", mew=1.2, label=f"{name}：P3 模擬四種速度")
+        for v, face, edge, text in (("P1", "white", "#8a9099", "P1 實飛"), ("P3", MEAS, "white", "P3 實飛")):
+            q = [r for r in laps(figure=fig_, version=v, view="board", experiment="full", finished=True, exp="") if r["rmse"] <= 7.0]
+            ax.plot([r["time"] for r in q], [r["rmse"] for r in q], mark, ms=10, color=face, mec=edge, mew=2 if face == "white" else 1.2, zorder=5 if v == "P3" else 4, label=f"{name}：{text}")
+    ax.set(xlim=(6, 28), ylim=(1, 7.2), xlabel="一圈時間（s）", ylabel="RMSE（cm）")
     ax.grid(False)
     fig.tight_layout(rect=(0, 0.13, 1, 1))
     h, l = ax.get_legend_handles_labels()
-    order = [l.index(f"{a}：{b}") for b in ("實飛一號機", "實飛二號機", "模擬四種速度") for a in ("圓形", "方形")]
+    order = [l.index(f"{a}：{b}") for b in ("P3 實飛", "P1 實飛", "P3 模擬四種速度") for a in ("圓形", "方形")]
     fig.legend([h[k] for k in order], [l[k] for k in order], loc="lower center", ncol=3, fontsize=13, columnspacing=1.4)
     save(fig, "speed")
 
@@ -749,11 +767,11 @@ def fig_third_path() -> None:
     import score
 
     def path(r: Dict[str, Any]) -> Tuple[Dict[str, Any], np.ndarray, np.ndarray]:
-        c = score.race_track(ROOT / "classmate" / "logs" / r["run"])
+        c = score.race_track(Path(r["folder"]))
         ok = np.isfinite(c["real"]).all(1) & (c["t"] > 0.3) & (c["t"] <= num(r["to_c"]) + 0.2)
         return c, c["t"][ok], np.column_stack([smooth(c["real"][ok, k], 5) for k in (0, 1)])
 
-    rows = sorted([r for r in results()["races"] if r["version"] == "L67" and r["to_c"]], key=lambda r: r["clock"])
+    rows = sorted([r for r in results()["races"] if r["version"] in ("L70F", "L70U") and r["to_c"]], key=lambda r: r["clock"])
     best = rows[0]
     c, t, p = path(best)
     fig, ax = plt.subplots(figsize=(6.4, 5.3))
@@ -776,50 +794,226 @@ def fig_third_path() -> None:
             ax.plot(*q, "o", ms=8, color="white", mec=MEAS, mew=2, zorder=7)
             ax.annotate(f"{s} s", q, (2, -19) if s == 10 else (8, 5), textcoords="offset points", fontsize=13, path_effects=HALO, zorder=8)
     lim = np.vstack([c["red"], c["C"][None], p])
-    ax.set(xlabel="水平位置（cm）", ylabel="高度（cm）", xlim=(lim[:, 0].min() - 22, lim[:, 0].max() + 26), ylim=(0, 268), title=f"L67 最快的一趟（{best['clock']:.1f} 秒）與其他 {len(rows) - 1} 趟")
+    ax.set(xlabel="水平位置（cm）", ylabel="高度（cm）", xlim=(lim[:, 0].min() - 22, lim[:, 0].max() + 26), ylim=(0, 268), title=f"L70 最快的一趟（{best['clock']:.1f} 秒）與其他 {len(rows) - 1} 趟")
     ax.set_aspect("equal")
     ax.grid(False)
     fig.tight_layout()
     save(fig, "third_path")
 
 
-VERSIONS = [(("L63", "L65"), "L63、L65"), (("L66",), "L66"), (("L67",), "L67"), (("L68",), "L68")]
+VERSIONS = [(("L63", "L65"), "L63、L65"), (("L66",), "L66"), (("L67",), "L67"), (("L68",), "L68"), (("L70F",), "L70 快速"), (("L70U",), "L70 極速")]
+
+
+def races(codes: Sequence[str], drone: str = "") -> List[Dict[str, Any]]:
+    return [r for r in results()["races"] if r["version"] in codes and (not drone or r["drone"] == drone)]
 
 
 def fig_third_versions() -> None:
     """第三關每一版的計分秒數與停上平台的比例"""
-    fig, (ax, bx) = plt.subplots(1, 2, figsize=(12.1, 4.6), gridspec_kw={"width_ratios": (1.7, 1)})
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(12.1, 4.6), gridspec_kw={"width_ratios": (1.35, 1)})
     rng = np.random.default_rng(3)
     for n, (codes, _) in enumerate(VERSIONS):
-        q = [r for r in results()["races"] if r["version"] in codes]
-        for off, d, color in ((-0.17, "1", MEAS), (0.17, "2", "#6a4ce2")):
-            v = [r for r in q if r["drone"] == d and r["clock"] is not None]
+        for off, d, color in ((-0.19, "1", MEAS), (0.19, "2", "#6a4ce2")):
+            v = [r for r in races(codes, d) if r["clock"] is not None]
             x = n + off + rng.uniform(-0.075, 0.075, len(v))
             for a, r in zip(x, v):
-                ax.plot(a, r["clock"], "o", ms=10, color=color if r["platform"] else "white", mec=color, mew=2.0, zorder=5)
+                ax.plot(a, r["clock"], "o", ms=9.5, color=color if r["platform"] else "white", mec=color, mew=2.0, zorder=5)
             if v:
                 m = float(np.median([r["clock"] for r in v]))
-                ax.plot([n + off - 0.14, n + off + 0.14], [m, m], color=INK, lw=2.6, zorder=6)
-                ax.text(n + off, 9.4, f"{m:.1f}", ha="center", fontsize=13.5, fontweight="bold", color=color)
-        for off, d, color in ((-0.19, "1", MEAS), (0.19, "2", "#6a4ce2")):
-            v = [r for r in q if r["drone"] == d]
+                ax.plot([n + off - 0.15, n + off + 0.15], [m, m], color=INK, lw=2.6, zorder=6)
+                ax.text(n, 8.35 if off < 0 else 6.95, f"{m:.1f}", ha="center", fontsize=13, fontweight="bold", color=color)
+        for off, d, color in ((-0.2, "1", MEAS), (0.2, "2", "#6a4ce2")):
+            v = races(codes, d)
             ok = sum(bool(r["platform"]) for r in v)
-            bx.bar(n + off, 100 * ok / max(1, len(v)), 0.34, color=color)
-            bx.text(n + off, 100 * ok / max(1, len(v)) + 2, f"{ok}/{len(v)}", ha="center", fontsize=13)
+            bx.bar(n + off, 100 * ok / max(1, len(v)), 0.37, color=color)
+            bx.text(n + 1.3 * off, 100 * ok / max(1, len(v)) + 2, f"{ok}/{len(v)}", ha="center", fontsize=11)
     for color, label in ((MEAS, "一號機"), ("#6a4ce2", "二號機")):
         ax.plot([], [], "o", ms=10, color=color, label=label)
     ax.plot([], [], "o", ms=10, color="white", mec=MUTED, mew=2, label="空心：沒停在平台")
     ax.plot([], [], color=INK, lw=2.6, label="中位數（下方數字）")
-    ax.legend(ncol=4, loc="upper center", fontsize=12.5, columnspacing=1.0, handletextpad=0.4)
-    ax.set(xticks=range(4), ylim=(8.2, 28.5), yticks=(10, 15, 20, 25), ylabel="計分秒數（愈少愈好）", title="每一趟的成績")
-    if sum(bool(r["windows_open"]) for r in results()["races"]):
-        ax.text(3, 25.2, "8 趟中有 6 趟開窗", ha="center", fontsize=12.5, color=MUTED)
-    bx.set(xticks=range(4), ylim=(0, 116), ylabel="停在平台上（%）", title="停上平台的趟數", yticks=(0, 25, 50, 75, 100))
+    ax.legend(ncol=2, loc="upper right", fontsize=12.5, columnspacing=1.0, handletextpad=0.4)
+    ax.set(xticks=range(len(VERSIONS)), ylim=(6.2, 29.5), yticks=(10, 15, 20, 25), ylabel="計分秒數（愈少愈好）", title="每一趟的成績")
+    bx.set(xticks=range(len(VERSIONS)), ylim=(0, 116), ylabel="停在平台上（%）", title="停上平台的趟數", yticks=(0, 25, 50, 75, 100))
+    ax.set_xticklabels([v[1] for v in VERSIONS], color=INK, fontsize=13.5)
+    bx.set_xticklabels([v[1].replace("、L65", "\nL65").replace("L70 ", "L70\n") for v in VERSIONS], color=INK, fontsize=12.5)
     for a in (ax, bx):
-        a.set_xticklabels([v[1] for v in VERSIONS], color=INK, fontsize=14)
         a.grid(axis="x", visible=False)
-    fig.tight_layout(w_pad=2.0)
+    fig.tight_layout(w_pad=1.6)
     save(fig, "third_versions")
+
+
+# ---------------------------------------------------------------- simulation against real flights
+KIND = [("circle", "fast", "P1", "圓形快速 P1"), ("circle", "fast", "P3", "圓形快速 P3"), ("square", "ultra", "P1", "方形極速 P1"), ("square", "ultra", "P2", "方形極速 P2"), ("square", "ultra", "P3", "方形極速 P3")]
+
+
+def real_laps(figure: str, speed: str, version: str, drone: str = "") -> List[Dict[str, Any]]:
+    """Finished flights of a version with the normal way of scoring; the first flight after a battery change is left out."""
+    return [r for r in laps(figure=figure, speed=speed, version=version, view="board", experiment="full", finished=True, exp="") if (not drone or r["drone"] == drone) and r["rmse"] <= 7.0]
+
+
+def compare(axs: Any, names: List[str], real: Callable[[int, str], List[Tuple[float, str]]], sim: Callable[[int, str], np.ndarray], keys: Sequence[Tuple[str, str, Tuple[float, float]]], digits: Sequence[int]) -> None:
+    """Rows = settings, columns = quantities. Dots: single flights; diamond with line: mean and spread of the simulation."""
+    y = np.arange(len(names))[::-1]
+    rng = np.random.default_rng(1)
+    for ax, (key, title, lim), dec in zip(axs, keys, digits):
+        for n, a in enumerate(y):
+            v = real(n, key)
+            for value, drone in v:
+                ax.plot(value, a + 0.17 + rng.uniform(-0.07, 0.07), "o", ms=9.5, color=DRONE[drone], mec="white", mew=1.1, zorder=5, alpha=0.9)
+            if v:
+                m = float(np.median([q[0] for q in v]))
+                ax.plot([m, m], [a + 0.02, a + 0.33], color=INK, lw=2.4, zorder=6)
+            q = sim(n, key)
+            q = q[np.isfinite(q)]
+            if len(q):
+                ax.plot([q.mean() - q.std(), q.mean() + q.std()], [a - 0.2] * 2, color=SIM, lw=2.6, zorder=3)
+                ax.plot(q.mean(), a - 0.2, "D", ms=9.5, color=SIM, mec="white", mew=1.2, zorder=4)
+            if v and len(q):
+                ax.text(lim[1], a, f"{m:.{dec}f}\n", ha="right", va="center", fontsize=12.5, color=MEAS, fontweight="bold", linespacing=1.15, path_effects=HALO)
+                ax.text(lim[1], a, f"\n{q.mean():.{dec}f}", ha="right", va="center", fontsize=12.5, color="#007a5e", fontweight="bold", linespacing=1.15, path_effects=HALO)
+        for a in y[:-1]:
+            ax.axhline(a - 0.5, color=GRID, lw=1.0)
+        ax.set(title=title, xlim=lim, ylim=(-0.55, len(names) - 0.45), yticks=y)
+        ax.set_yticklabels(names, fontsize=14, color=INK)
+        ax.tick_params(axis="y", length=0)
+        ax.grid(axis="y", visible=False)
+    axs[0].plot([], [], "o", ms=9.5, color=MEAS, label="實飛一號機（每點一趟）")
+    axs[0].plot([], [], "o", ms=9.5, color=DRONE["drone2"], label="實飛二號機")
+    axs[0].plot([], [], color=INK, lw=2.4, label="實飛中位數")
+    axs[0].plot([], [], "D", ms=9.5, color=SIM, label="模擬（平均 ± 標準差）")
+
+
+def fig_compare_laps() -> None:
+    """模擬與實飛：圓形、方形三個版本的 RMSE、時間、離板偏差"""
+    fig, axs = plt.subplots(1, 3, figsize=(12.1, 5.0), sharey=True)
+    sim_key = {"rmse": "g_rmse", "time": "g_time", "gap_rms": "gap_rms"}
+    compare(axs, [k[3] for k in KIND], lambda n, key: [(num(r[key]), r["drone"]) for r in real_laps(*KIND[n][:3])],
+            lambda n, key: version_laps(KIND[n][2], KIND[n][0], KIND[n][1], sim_key[key]),
+            (("rmse", "RMSE（cm）", (0, 9.4)), ("time", "一圈時間（s）", (6, 18.2)), ("gap_rms", "離板距離的偏差 RMS（cm）", (0, 62))), (1, 1, 0))
+    fig.tight_layout(rect=(0, 0.075, 1, 1), w_pad=1.2)
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="lower center", ncol=4, fontsize=13.5, columnspacing=1.6)
+    save(fig, "compare_laps")
+
+
+def fig_compare_third() -> None:
+    """模擬與實飛：第三關到 B、到 C 的時間和計分秒數"""
+    kinds = [v for v in VERSIONS if v[0][0] in ("L66", "L67", "L68", "L70F", "L70U")]
+    fig, axs = plt.subplots(1, 3, figsize=(12.1, 5.0), sharey=True)
+    sim_key = {"to_b": "t_B", "to_c": "t_C", "clock": "score"}
+    compare(axs, [k[1] for k in kinds], lambda n, key: [(num(r[key]), f"drone{r['drone']}") for r in races(kinds[n][0]) if r[key] is not None and r["clock"] is not None],
+            lambda n, key: np.array([num(r[sim_key[key]]) for r in results()["sim"]["third"] if r["code"] == kinds[n][0][0] and r["score"] is not None], float),
+            (("to_b", "到 B（s）", (6, 22.6)), ("to_c", "到 C（s）", (10, 27.4)), ("clock", "計分（s）", (8, 27.0))), (1, 1, 1))
+    fig.tight_layout(rect=(0, 0.075, 1, 1), w_pad=1.2)
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="lower center", ncol=4, fontsize=13.5, columnspacing=1.6)
+    save(fig, "compare_third")
+
+
+def fig_error_parts() -> None:
+    """誤差從哪裡來：平面內的控制誤差、離板距離造成的投影誤差、實際的 RMSE"""
+    fig, axs = plt.subplots(1, 2, figsize=(12.1, 4.5), sharey=True, gridspec_kw={"width_ratios": (1.0, 1.35)})
+    parts = (("rmse_own", "rmse_own", "平面內的控制誤差", "#8fbdf2"), ("projection", "projection", "離板距離量錯造成的投影誤差", "#f2a600"), ("rmse", "g_rmse", "實際離白線的 RMSE", "#1f66bd"))
+    for ax, figure, speed, versions, title in ((axs[0], "circle", "fast", ("P1", "P3"), "圓形快速"), (axs[1], "square", "ultra", ("P1", "P2", "P3"), "方形極速")):
+        for n, v in enumerate(versions):
+            q = real_laps(figure, speed, v)
+            for k, (key, sim, label, color) in enumerate(parts):
+                x = n + 0.27 * (k - 1)
+                m = float(np.median([num(r[key]) for r in q]))
+                ax.bar(x, m, 0.25, color=color, label=label if not n else None, zorder=2)
+                ax.text(x, 0.16, f"{m:.1f}", ha="center", va="bottom", fontsize=15, fontweight="bold", zorder=6, color="white" if key == "rmse" else INK)
+                w = version_laps(v, figure, speed, sim).mean()
+                ax.plot(x, w, "D", ms=10, color=SIM, mec="white", mew=1.4, zorder=5, label="模擬（平均）" if not n and not k else None)
+        ax.set(xticks=range(len(versions)), title=title, ylim=(0, 5.9))
+        ax.set_xticklabels([f"{v}（{len(real_laps(figure, speed, v))} 趟）" for v in versions], fontsize=14, color=INK)
+        ax.grid(axis="x", visible=False)
+    axs[0].set_ylabel("cm（實飛中位數）")
+    h, l = axs[0].get_legend_handles_labels()
+    order = [l.index(p_[2]) for p_ in parts] + [l.index("模擬（平均）")]
+    fig.tight_layout(rect=(0, 0.085, 1, 1), w_pad=1.6)
+    fig.legend([h[k] for k in order], [l[k] for k in order], loc="lower center", ncol=4, fontsize=13.5, columnspacing=1.6)
+    save(fig, "error_parts")
+
+
+def fig_gap() -> None:
+    """離板距離在一圈中的變化：模擬與實飛，P1、P2、P3"""
+    from flight_report import Flight
+
+    fig, axs = plt.subplots(2, 3, figsize=(12.1, 4.9), sharex=True, sharey=True)
+    for c, v in enumerate(("P1", "P2", "P3")):
+        a, b = axs[:, c]
+        sim = [r for r in results()["sim"]["laps"] if r["tag"].startswith(f"version/{v}/square/ultra/") and r.get("course")][:6]
+        for r in sim:
+            q = r["course"]
+            t, g, k = np.array(q["t"]), np.array(q["gap"]), np.array(q["track"])
+            a.plot(t[k] - t[k][0], g[k], color=SIM, lw=1.6, alpha=0.75)
+        flown = sorted(real_laps("square", "ultra", v) + (laps(figure="square", version=v, view="camera", experiment="full", finished=True, exp="") if v == "P3" else []), key=lambda r: r["run"])
+        flown = [r for r in flown if r["run"] >= "20261226"]
+        for r in flown[-6:]:
+            f = Flight(folder(r), real=True)
+            b.plot(f.t[f.track] - f.t[f.track][0], f.gap[f.track], color=DRONE[r["drone"]], lw=1.6, alpha=0.75)
+        a.set_title(f"{v}：偏差 模擬 {version_laps(v, 'square', 'ultra', 'gap_rms').mean():.0f} cm，實飛 {np.median([r['gap_rms'] for r in real_laps('square', 'ultra', v)]):.0f} cm", fontsize=14)
+        for ax in (a, b):
+            ax.axhline(65, color=INK, lw=1.4, ls=(0, (4, 3)), zorder=6)
+            ax.set(xlim=(0, 13), ylim=(-5, 150), xticks=(0, 4, 8, 12), yticks=(0, 50, 100, 150))
+        b.set_xlabel("開始循跡後的時間（s）")
+    axs[0][0].set_ylabel("模擬\n離板距離（cm）")
+    axs[1][0].set_ylabel("實飛\n離板距離（cm）")
+    axs[0][0].text(0.3, 132, "虛線：目標 65 cm", fontsize=12.5, path_effects=HALO)
+    fig.tight_layout(h_pad=0.7, w_pad=0.9)
+    save(fig, "gap")
+
+
+def fig_gap_delay() -> None:
+    """離板距離迴路：鑑別前後方向的延遲，以及延遲估錯時的響應"""
+    d = json.loads((OUT / "distance.json").read_text(encoding="utf-8"))
+    fig, (a, b) = plt.subplots(1, 2, figsize=(12.1, 4.5), gridspec_kw={"width_ratios": (1, 1.25)})
+    x, e = np.array(d["delay"]), np.array(d["error"])
+    a.plot(x, e.min(0), color=MODEL)
+    a.plot(0.45, d["guess"]["rms"], "X", ms=13, color=TRACK, mec="white", mew=1.2, zorder=6)
+    note(a, "P2 的假設：0.45 s，\n再加 0.7 s 慢慢加速", (0.46, d["guess"]["rms"] + 0.05), (0.42, 13.1), TRACK, fontsize=13.5, fontweight="bold")
+    k = int(e.min(0).argmin())
+    lo, hi = x[e.min(0) <= e.min() + 0.45][[0, -1]]
+    a.axvspan(lo, hi, color="#e6f5ef", lw=0)
+    a.text(0.5 * (lo + hi), 9.02, f"最小在 {lo:.2f}～{hi:.2f} s", ha="center", va="top", color="#007a5e", fontsize=13.5, fontweight="bold")
+    a.set(xlabel="假設的延遲（s）", ylabel="模型與實測的差（cm）", title=f"鑑別：{len(d['flights'])} 趟實飛的離板距離", xlim=(0.2, 1.2), ylim=(8.4, 14))
+    for name, color, ls, lw, label in (("P2, as assumed", "#8a9099", (0, (1.6, 1.4)), 2.6, "P2 設計時以為的"), ("P2", TRACK, "-", 3.0, "P2 用在真正的延遲上"), ("P3", SIM, "-", 3.0, "P3：延遲改成 0.68 s")):
+        q = d["loop"][name]
+        b.plot(q["recovery"]["t"], q["recovery"]["gap"], color=color, ls=ls, lw=lw, label=f"{label}（ζ = {q['zeta']:.2f}）")
+    b.axhline(65, color=INK, lw=1.4, ls=(0, (4, 3)))
+    b.set(xlim=(0, 11), ylim=(52, 112), xlabel="時間（s）", ylabel="離板距離（cm）", title="理想條件的模擬：從 105 cm 拉回 65 cm")
+    b.legend(loc="upper right", fontsize=13.5)
+    fig.tight_layout(w_pad=2.0)
+    save(fig, "gap_delay")
+
+
+def fig_drones() -> None:
+    """兩台無人機：同一套控制器的 RMSE、離板偏差與第三關秒數"""
+    fig, axs = plt.subplots(1, 3, figsize=(12.1, 4.5), gridspec_kw={"width_ratios": (1.25, 1.25, 1)})
+    rng = np.random.default_rng(2)
+    groups = [("圓形\nP1", lambda d, k: [num(r[k]) for r in real_laps("circle", "fast", "P1", d) + real_laps("circle", "ultra", "P1", d)]),
+              ("圓形\nP3", lambda d, k: [num(r[k]) for r in real_laps("circle", "fast", "P3", d) + real_laps("circle", "ultra", "P3", d)]),
+              ("方形\nP1", lambda d, k: [num(r[k]) for r in real_laps("square", "ultra", "P1", d)]),
+              ("方形\nP2", lambda d, k: [num(r[k]) for r in real_laps("square", "ultra", "P2", d)])]
+    third = [("L66", lambda d, k: [num(r["clock"]) for r in races(("L66",), d[-1]) if r["clock"]]), ("L67", lambda d, k: [num(r["clock"]) for r in races(("L67",), d[-1]) if r["clock"]]),
+             ("L70", lambda d, k: [num(r["clock"]) for r in races(("L70F", "L70U"), d[-1]) if r["clock"]])]
+    for ax, sets, key, title, lim, low in ((axs[0], groups, "rmse", "一圈的 RMSE（cm）", (0, 7.4), 0.25), (axs[1], groups, "gap_rms", "離板距離的偏差（cm）", (0, 52), 1.7), (axs[2], third, "", "第三關計分（s）", (6, 24), 6.6)):
+        for n, (_, get) in enumerate(sets):
+            for off, d in ((-0.2, "drone1"), (0.2, "drone2")):
+                v = get(d, key)
+                if not v:
+                    continue
+                ax.plot(n + off + rng.uniform(-0.07, 0.07, len(v)), v, "o", ms=9, color=DRONE[d], mec="white", mew=1.1, zorder=5, alpha=0.9)
+                m = float(np.median(v))
+                ax.plot([n + off - 0.16, n + off + 0.16], [m, m], color=INK, lw=2.6, zorder=6)
+                ax.text(n + 1.3 * off, low, f"{m:.0f}" if key == "gap_rms" else f"{m:.1f}", ha="center", fontsize=13, fontweight="bold", color=DRONE[d], path_effects=HALO, zorder=7)
+        ax.set(xticks=range(len(sets)), ylim=lim, title=title, xlim=(-0.55, len(sets) - 0.45))
+        ax.set_xticklabels([q[0] for q in sets], fontsize=13.5, color=INK)
+        ax.grid(axis="x", visible=False)
+    for d, label in (("drone1", "一號機"), ("drone2", "二號機")):
+        axs[0].plot([], [], "o", ms=10, color=DRONE[d], label=label)
+    axs[0].plot([], [], color=INK, lw=2.6, label="中位數（下方數字）")
+    fig.tight_layout(rect=(0, 0.075, 1, 1), w_pad=1.4)
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="lower center", ncol=3, fontsize=13.5)
+    save(fig, "drones")
 
 
 def fig_distance() -> None:
@@ -882,29 +1076,31 @@ def fig_static() -> None:
 
 
 def fig_parity() -> None:
-    """每一組增益：模型預測與實測的超越量、上升時間"""
-    fig, axs = plt.subplots(1, 2, figsize=(8.0, 4.4))
+    """每一組增益：實測、沒有擾動的模型、完整模擬的超越量與上升時間"""
+    fig, axs = plt.subplots(1, 2, figsize=(8.0, 4.6))
     sets: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     for q in results()["theory"]["tests"]:
         if q["exp"] in ("A1", "A2", "A7"):
             sets.setdefault((q["axis"], q["kp"], q["ki"], q["kd"], q["pred"]), q)
-    for ax, key, lim, title in zip(axs, ("M_p_pct", "t_r_s"), ((-5, 92), (0, 3.2)), ("超越量（%）", "上升時間（s）")):
+    for ax, key, lim, title in zip(axs, ("M_p_pct", "t_r_s"), ((-5, 92), (0, 3.0)), ("超越量（%）", "上升時間（s）")):
         ax.plot(lim, lim, color=INK, lw=1.3, ls=(0, (4, 3)))
-        d = []
-        for axis, mark, color, name in (("x", "o", MEAS, "水平"), ("z", "s", "#6a4ce2", "垂直")):
-            for (a, kp, ki, kd, pred), q in sets.items():
-                if a != axis:
-                    continue
-                v = mean_sd([r[key] for r in hover(a, exp=("A1", "A2", "A7"), kp=kp, ki=ki, kd=kd, pred=True if pred else None)])
-                ax.errorbar(num(q[f"model_{key}"]), v[0], v[1], fmt=mark, ms=10, color=color, mec="white", mew=1.2, elinewidth=1.6, capsize=0, zorder=5)
-                d.append(v[0] - num(q[f"model_{key}"]))
-            ax.plot([], [], mark, ms=10, color=color, label=name)
-        d = np.array(d)[np.isfinite(d)]
-        ax.set(xlim=lim, ylim=lim, xlabel="模型預測", ylabel="實測", title=title)
+        diff: Dict[str, List[float]] = {"model": [], "sim": []}
+        for (a, kp, ki, kd, pred), q in sets.items():
+            real = mean_sd([r[key] for r in hover(a, exp=("A1", "A2", "A7"), kp=kp, ki=ki, kd=kd, pred=True if pred else None)])[0]
+            sim = mean_sd(simulated(a, q["exp"], q["label"], key))[0]
+            for name, v, mark, color in (("model", num(q[f"model_{key}"]), "o", MODEL), ("sim", sim, "D", SIM)):
+                ax.plot(real, v, mark, ms=9.5 if mark == "o" else 8.5, color=color, mec="white", mew=1.1, zorder=5 if mark == "D" else 4)
+                diff[name].append(v - real)
+        m = {k: np.array(v)[np.isfinite(v)] for k, v in diff.items()}
+        ax.set(xlim=lim, ylim=lim, xlabel="實測", ylabel="預測", title=title)
         ax.set_aspect("equal")
-        ax.text(0.97, 0.05, f"平均差 {d.mean():+.1f}\nRMS {np.sqrt(np.mean(d**2)):.1f}" if key == "M_p_pct" else f"平均差 {d.mean():+.2f}\nRMS {np.sqrt(np.mean(d**2)):.2f}", transform=ax.transAxes, ha="right", va="bottom", fontsize=13)
-    axs[0].legend(loc="upper left")
-    fig.tight_layout(w_pad=1.4)
+        form = "{:+.1f}" if key == "M_p_pct" else "{:+.2f}"
+        ax.text(0.98, 0.17, "模型平均差 " + form.format(m["model"].mean()), transform=ax.transAxes, ha="right", va="bottom", fontsize=13, color="#b04a12", fontweight="bold", path_effects=HALO)
+        ax.text(0.98, 0.05, "模擬平均差 " + form.format(m["sim"].mean()), transform=ax.transAxes, ha="right", va="bottom", fontsize=13, color="#007a5e", fontweight="bold", path_effects=HALO)
+    axs[0].plot([], [], "o", ms=9.5, color=MODEL, label="模型（沒有擾動）")
+    axs[0].plot([], [], "D", ms=8.5, color=SIM, label="模擬（加氣流、雜訊）")
+    fig.tight_layout(w_pad=1.4, rect=(0, 0.08, 1, 1))
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="lower center", ncol=2, fontsize=13.5)
     save(fig, "parity")
 
 
@@ -936,7 +1132,7 @@ def loop_row(name: str, exp: str, axis: str, titles: Sequence[str], said: Callab
     if flown:
         axs[0].plot([], [], color=MEAS, lw=1.6, label="實測")
     if waiting:
-        axs[0].plot([], [], color=SIM, lw=1.6, label="模擬（還沒實飛）")
+        axs[0].plot([], [], color=SIM, lw=1.6, label="模擬（沒有實飛）")
     axs[0].plot([], [], color=MODEL, lw=2.8, ls=(0, (5, 2)), label="模型")
     h, l = axs[0].get_legend_handles_labels()
     fig.tight_layout(rect=(0, 0, 1, 0.92), w_pad=0.8)

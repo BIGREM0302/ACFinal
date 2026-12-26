@@ -232,6 +232,7 @@ def fly(job):
         out["pad"] = bool(stands and T[-1] + 5. - out["t_C"] < 20.)
     if out["t_C"] == out["t_C"]:
         out["score"] = out["t_C"] + out["exits"] + 3 * out["black"] - 3 * out["pad"]
+    out["pen"] = pen_from - out["t_B"] if pen_from is not None else np.nan      # the pointer starts so long before (-) or after the arrival at B
     if opt.get("trace"):
         out["log"], out["race"] = log, r.events
     return out
@@ -271,6 +272,7 @@ if __name__ == "__main__":
     p.add_argument("--view", choices=("board", "camera"), default="board")
     p.add_argument("--pen-early", action="store_true", help="雷射點在飛機飛到圓弧後段時就開始往左帶")
     p.add_argument("--set", nargs="*", default=[], metavar="名稱=值")
+    p.add_argument("--json", help="每一趟的結果另存成這個檔案")
     a = p.parse_args()
     values = {k: ast.literal_eval(v) for k, v in (q.split("=", 1) for q in a.set)}
     import race
@@ -278,5 +280,10 @@ if __name__ == "__main__":
         if code not in race.PROFILES or isinstance(race.PROFILES[code], str):
             p.error(race.PROFILES.get(code) or f"沒有 {code}，可以用：{'、'.join(race.PROFILES)}")
     began = time.time()
-    table(run(a.codes, a.n, dict(wind=a.wind, view=a.view, pen_early=a.pen_early, set=values)), a.codes)
+    flown = run(a.codes, a.n, dict(wind=a.wind, view=a.view, pen_early=a.pen_early, set=values))
+    table(flown, a.codes)
+    if a.json:
+        import json
+        plain = lambda v: {k: plain(q) for k, q in v.items()} if isinstance(v, dict) else None if isinstance(v, float) and v != v else v.item() if hasattr(v, "item") else v
+        Path(a.json).write_text(json.dumps([plain(q) for q in flown]), encoding="utf-8")
     print(f"{a.n} 趟／版本，{time.time() - began:.0f} 秒")
