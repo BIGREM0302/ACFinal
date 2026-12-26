@@ -1,7 +1,7 @@
 """Score of a flight by the teaching assistants' rules (December 2026, summary in docs/SCORING.md).
 
 Circle and square, each for itself:   grade = 75 + 25 * raw / 100,  raw = accuracy (70) + time (30)
-  accuracy  RMSE of the distance to the white line over the whole lap: 2 cm or less = 70, 15 cm or more = 0, linear between
+  accuracy  RMSE of the distance to the white line (square: sharp corners) over the whole lap: 2 cm or less = 70, 15 cm or more = 0
   time      from the first touch of the red track to passing the finish line there: 15 s or less = 30, 60 s or more = 0
   not finished: no time points, accuracy points times the finished part of the lap
 Third course (race):  seconds from GO to the lower blue square + 1 for each time outside the red + 3 for each touch of the
@@ -139,7 +139,11 @@ def lap_flight(run: Path, measured: bool = True) -> Optional[Dict[str, Any]]:
 
     measured=False: with the distance the program believed in during the flight (all numbers of the report of 2026-12-26)."""
     info = json.loads((run / "info.json").read_text(encoding="utf-8"))
-    line = info.get("line_cm")
+    line = info.get("line_cm")                 # what the drone followed; its corners are rounded
+    if measured and line:                      # the score counts from the white line itself, with its real corners
+        from scene import white_line
+        ideal = white_line(str(info.get("figure")))
+        line = info.get("white_cm") or (line if ideal is None else ideal.tolist())
     if not line or info.get("kind", "lap") not in ("lap", "tracking"):
         return None
     d = _table(run / "data.csv", ["time_s", "x_board_cm", "y_board_cm", "x_camera_cm", "y_camera_cm"])

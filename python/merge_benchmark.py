@@ -31,12 +31,13 @@ FRAME_S, LATENCY_S = 1.0 / 29.97, 0.010
 # What the narrow size measurement of P1 reports for the true distance (median of 55 laps, truth from the video)
 TRUE_GAP = np.array([3.5, 17.8, 33.2, 48.6, 63.9, 77.2, 91.5, 105.2, 127.7, 191.8, 260.0])
 SEEN_GAP = np.array([12.2, 27.0, 39.4, 53.9, 60.1, 64.0, 67.6, 70.2, 83.6, 116.7, 130.0])
-_REF: Dict[str, Tuple[SceneReference, BoardCamera]] = {}
+_REF: Dict[Tuple[str, float, float], Tuple[SceneReference, BoardCamera]] = {}
 
 
 def picture_reference(name: str, cfg: Dict[str, Any]) -> Tuple[SceneReference, BoardCamera]:
     """The centre line as the extraction delivers it, without drawing and analysing a picture."""
-    if name not in _REF:
+    key = (name, float(cfg["vision_track"]["corner_smooth_cm"]), float(cfg["vision_track"]["corner_smooth_max_offset_cm"]))
+    if key not in _REF:
         import cv2
 
         cam = BoardCamera(968.0, 640.0, 360.0, pitch=np.radians(4.2))
@@ -47,8 +48,8 @@ def picture_reference(name: str, cfg: Dict[str, Any]) -> Tuple[SceneReference, B
         mask = np.zeros((720, 1280), np.uint8)
         cv2.polylines(mask, [np.round(cam.to_picture(figure(name))).astype(np.int32).reshape(-1, 1, 2)], True, 255, int(20 / k))
         pts = _smooth_corners_within_band(pts, mask, k, True, float(t["corner_smooth_cm"]), float(t["corner_smooth_max_offset_cm"]), 2.5)
-        _REF[name] = (SceneReference(waypoints_px=pts, closed_loop=True, red_mask=mask), cam)
-    return _REF[name]
+        _REF[key] = (SceneReference(waypoints_px=pts, closed_loop=True, red_mask=mask, sharp_px=cam.to_picture(figure(name))), cam)
+    return _REF[key]
 
 
 def polyline_distance(p: np.ndarray, line: np.ndarray) -> np.ndarray:
@@ -143,7 +144,7 @@ def simulate(opt: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> Dict
                      out["rc"][2], out.get("dbg", {}).get("lap", 0.0), float(out.get("guard", 0)), twin.vx, twin.vz, q[0], q[1]))
         if out["should_land"] or twin.crashed:
             break
-    return dict(rows=np.array(rows), line=scene.line, crashed=twin.crashed, wall=twin.wall_hit, mission=mission, scene=scene, twin=twin, last=out)
+    return dict(rows=np.array(rows), line=scene.line, white=scene.white, crashed=twin.crashed, wall=twin.wall_hit, mission=mission, scene=scene, twin=twin, last=out)
 
 
 def fly(opt: Dict[str, Any]) -> Dict[str, float]:
@@ -170,7 +171,7 @@ def fly(opt: Dict[str, Any]) -> Dict[str, float]:
              gap_rms=float(np.sqrt(np.mean((a[a[:, 1] == int(MissionPhase.TRACKING), 6] - 65.0) ** 2))) if (a[:, 1] == int(MissionPhase.TRACKING)).any() else np.nan,
              gap_top=float(np.median(a[a[:, 3] < -200.0, 6])) if (a[:, 3] < -200.0).any() else np.nan, gap_low=float(np.median(a[a[:, 3] > -72.0, 6])) if (a[:, 3] > -72.0).any() else np.nan,
              gap_err=float(np.sqrt(np.mean((a[:, 7] - a[:, 6]) ** 2))), guard=float(a[:, 12].sum()), min_h=float(-a[:, 3].max()), lap=float(a[-1, 11]), miss=miss)
-    g = score_lap(a[:, 0], a[:, col[0]], a[:, col[1]], r["line"])
+    g = score_lap(a[:, 0], a[:, col[0]], a[:, col[1]], r["white"])
     m.update(grade=g["grade"] if g and not r["crashed"] else 0.0, g_rmse=g["rmse_cm"] if g else np.nan, g_time=g["time_s"] if g else np.nan, g_fin=float(bool(g and g["finished"])))
     if g:       # error of the first two seconds after the first touch of the red track, and of the rest
         w = (a[:, 0] >= g["start_s"]) & (a[:, 0] <= g["stop_s"])
@@ -236,7 +237,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     a = ap.parse_args()
     if a.check:
-        a.speeds, a.views, a.n, a.laps = ",".join(profiles.SPEEDS), "board", 6, "P1,P2"
+        a.speeds, a.views, a.n, a.laps = ",".join(profiles.SPEEDS), "board", 6, ",".join(profiles.LAPS)
     import yaml
 
     extra = {k: yaml.safe_load(v) for k, v in (q.split("=", 1) for q in a.set)}

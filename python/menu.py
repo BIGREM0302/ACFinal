@@ -36,7 +36,7 @@ PACES = {"safe": "安全", "fast": "快速", "ultra": "極速"}     # only L69
 VIEW_SHORT = {"board": "開（投影到板子）", "middle": "折衷（待試飛）", "camera": "關（看攝影機畫面）"}
 LAUNCH_CM = {("circle", "board"): 58, ("circle", "middle"): 52, ("circle", "camera"): 46,
              ("square", "board"): 75, ("square", "middle"): 69, ("square", "camera"): 64}
-LAUNCH_P2 = {("circle", "board"): 75, ("circle", "middle"): 69, ("circle", "camera"): 63}      # P2 joins the circle on its right side
+LAUNCH_RIGHT = {("circle", "board"): 75, ("circle", "middle"): 69, ("circle", "camera"): 63}      # P2 and P3 join the circle on its right side
 MIN_BATTERY = 40
 WIFI_FRESH_S = 60.0  # S and V must answer at once, asking Windows for the Wi-Fi takes a while
 _NET: Dict[str, Any] = {"t": -1e9, "names": []}
@@ -106,7 +106,7 @@ def launch_text(choice: Dict[str, Any]) -> str:
     if choice["task"] == "laser":
         return f"A 中線往左 {13 if view_now(choice) == 'camera' else 2} cm、離板 72 cm、機頭朝板"
     at = (choice["task"], choice["view"])
-    cm = LAUNCH_P2.get(at, LAUNCH_CM.get(at)) if choice["lap"] == "P2" else LAUNCH_CM.get(at)
+    cm = LAUNCH_RIGHT.get(at, LAUNCH_CM.get(at)) if choice["lap"] != "P1" else LAUNCH_CM.get(at)
     return (f"中線往右 {cm} cm" if cm else "左右位置看畫面上的紫色圈") + "、離板 65 cm、機頭朝板"
 
 
@@ -153,9 +153,12 @@ def expected_text(choice: Dict[str, Any], drone: str) -> str:
         else:
             text = "這個形狀還沒飛過"
         setting = label("speeds", choice["speed"]) + ("" if choice["lap"] == "P1" else f" {choice['lap']}")
-        if choice["lap"] == "P2":
-            q = d["laps_p2"].get(choice["task"], {}).get(choice["speed"])
-            text = f"模擬約 {q[1]} 分（同一個模擬 P1 是 {q[0]} 分），還沒實飛" if q and choice["view"] == "board" else "P2 還沒實飛，先飛評分修正「開」"
+        if choice["lap"] != "P1":
+            s = d["laps_sim"].get(choice["task"], {}).get(choice["speed"])
+            v = d["laps_flown"].get(choice["lap"], {}).get(choice["task"], {}).get(choice["speed"], {}).get(drone)
+            text = (f"{name} 實飛 {v[2]} 趟 {v[0]:.1f}～{v[1]:.1f}" if v else f"{choice['lap']} 這個設定還沒實飛") if choice["view"] == "board" else "只有評分修正「開」實飛過"
+            if s and choice["view"] == "board":
+                text += f"；模擬 P1 {s[0]}、P2 {s[1]}、P3 {s[2]}"
     own = score.history(TASK_TEXT[choice["task"]][:3] if choice["task"] == "laser" else TASK_TEXT[choice["task"]], drone, setting, view_now(choice))
     if own:
         text += f"\n  {'　' * 8}這台電腦的紀錄 {len(own)} 趟：{min(own):.1f}～{max(own):.1f}"
@@ -480,7 +483,7 @@ def main() -> None:
             choice["laser"] = names[(names.index(choice["laser"]) + 1) % len(names)]
             news, fresh = f"已改成：控制器 {VERSIONS[choice['laser']]}", False
         elif k == "c":
-            choice["lap"] = "P2" if choice["lap"] == "P1" else "P1"
+            choice["lap"] = profiles.LAPS[(profiles.LAPS.index(choice["lap"]) + 1) % len(profiles.LAPS)]
             news, fresh = f"已改成：控制器 {LAPS[choice['lap']]}。起飛點：{launch_text(choice)}", False
         elif k == "s" and choice["task"] == "laser":
             if choice["laser"] == "next":

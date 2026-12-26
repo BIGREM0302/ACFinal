@@ -148,7 +148,7 @@ def _curved(w: float, k: float) -> float:
 
 def video_depth(p: TwinParams, rng: np.random.Generator, level: float = 1.0) -> TwinParams:
     """Forward / backward motion as in the videos of 2026-12-25 and 26. One flight in seven (just after a battery change)
-    drifts to the camera instead of to the board."""
+    drifts to the camera instead of to the board. Delay from the flights of P2 at 17:08-17:17: they moved the pitch stick far enough."""
 
     def n(s: float) -> float:
         return float(np.clip(rng.normal(0.0, 1.0), -2.0, 2.0)) * s * level
@@ -156,9 +156,9 @@ def video_depth(p: TwinParams, rng: np.random.Generator, level: float = 1.0) -> 
     cold = rng.random() < 0.14 * min(1.0, level)
     top = float(np.clip(80.0 + n(13.0), 57.0, 110.0))                    # height at the hand-over, 35 flights
     wake = 2.40 + n(0.04) if rng.random() < 0.65 else float(rng.uniform(2.9, 3.9))    # obeys rc from here on, late when not warmed up
-    return replace(p, t_wake=wake, roll_wait_s=0.25, z_soft_s=0.05, hover_top=max(60.5, top), hover_end=top, hover_tau=1.6, hover_dx=n(3.3), depth_lag_s=0.7 * (1 + n(0.15)), depth_delay_s=0.45 + n(0.08), ky=1.7 * (1 + n(0.13)), dby=4.5 + n(0.8), suction=7.0 + n(1.5),
-                   by=float(rng.uniform(-20.0, -5.0)) if cold else 6.0 + n(3.5), push_x=0.07 + n(0.05), push_up=-0.02 + n(0.05),
-                   corner_kick=max(0.0, 28.0 + n(9.0)), dvy=6.0, tcy=1.2, yaw=math.radians(n(2.0)), wall_gap=66.0 + n(7.0))
+    return replace(p, t_wake=wake, roll_wait_s=0.25, z_soft_s=0.05, hover_top=max(60.5, top), hover_end=top, hover_tau=1.6, hover_dx=n(3.3), depth_lag_s=max(0.08, 0.18 + n(0.05)), depth_delay_s=0.68 + n(0.07), ky=1.7 * (1 + n(0.12)), dby=3.5 + n(0.8), suction=11.0 + n(3.0),
+                   by=float(rng.uniform(-20.0, -5.0)) if cold else 5.0 + n(4.0), push_x=0.13 + n(0.06), push_up=-0.02 + n(0.05),
+                   corner_kick=max(0.0, 10.0 + n(6.0)), dvy=6.0, tcy=1.2, yaw=math.radians(n(2.0)), wall_gap=66.0 + n(7.0))
 
 
 class _VelocityLoop:
@@ -278,7 +278,7 @@ class TelloTwin:
             self.vx = self.lx.step(w + p.bx) + self.dx
             self.vz = self.lz.step(soft * p.kz * _dead_zone(-c, p.dbz) + p.bz + slip) + self.dz
             if p.depth_lag_s > 0.0:
-                pull = p.suction * (65.0 / max(12.0, self.gap) - 1.0)
+                pull = min(38.0, p.suction * (65.0 / max(12.0, self.gap) - 1.0))
                 if self.vx > 15.0 and self.floor - self.y < 85.0:
                     self._t_low = t if self._t_low is None else self._t_low
                     pull += p.corner_kick * math.exp(-max(0.0, t - self._t_low - 0.6) / 0.5)

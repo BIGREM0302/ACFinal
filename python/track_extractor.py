@@ -30,6 +30,7 @@ class SceneReference:
     obstacle_bbox: Optional[Tuple[int, int, int, int]] = None
     circle_params: Optional[Tuple[float, float, float]] = None  # optional (cx, cy, r_px) if circular
     notes: List[str] = field(default_factory=list)
+    sharp_px: Optional[np.ndarray] = None  # the line as it is on the board: way points before the corners were rounded
     found: bool = True  # False = no closed red line in the picture, the way points are only a stand-in: never fly them
 
 
@@ -669,6 +670,7 @@ def extract_scene_reference(bg_bgr: np.ndarray, cfg: Dict[str, Any]) -> SceneRef
                     red_mask=red_mask,
                     circle_params=circle_params,
                     notes=notes,
+                    sharp_px=raw_wps,
                 )
 
         # Fallback if no closed red loop found

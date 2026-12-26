@@ -23,6 +23,18 @@ DRONE_W = 17.5  # width of the Tello with propeller guards [cm]
 VIEW_NAMES = {"camera": "攝影機畫面（不修正）", "board": "正對板子（投影修正）", "middle": "折衷（修正一半）"}
 
 
+def white_line(shape: str, size: float = 150.0, low: float = 60.0) -> Optional[np.ndarray]:
+    """The white line on the board [cm], corners not rounded. None for figures whose size is not known beforehand."""
+    if shape == "circle":
+        a = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False)
+        return np.column_stack([0.5 * size * np.cos(a), -(low + 0.5 * size) - 0.5 * size * np.sin(a)])
+    if shape == "square":
+        h, n = 0.5 * size, int(size)
+        c = np.array([[h, -low], [h, -low - size], [-h, -low - size], [-h, -low]])
+        return np.vstack([a + (b - a) * np.arange(n)[:, None] / n for a, b in zip(c, np.roll(c, -1, axis=0))])
+    return None
+
+
 class FlatScene:
     """Picture coordinates scaled by px2cm, no geometry."""
 
@@ -76,6 +88,9 @@ class BoardScene:
         k = self._launch_index(line, join)
         self.line = np.roll(line, -k, axis=0)
         self.ref = replace(ref, waypoints_px=self.line, circle_params=None)
+        self.white = white_line(self.cam.shape, float(g.get("size_cm", 150.0)), float(g.get("line_low_cm", 60.0)))   # what the score is measured to
+        if self.white is None:
+            self.white = self.line if ref.sharp_px is None else self.cam.to_plane(ref.sharp_px)
         self.launch = (float(self.line[0, 0]), float(self.line[0, 1]))   # where the lap starts, control coordinates
         fx = self.cam.foot[0]
         k = 1.0 if self.view == "board" else self.scale / self.half if self.view == "middle" else self.scale

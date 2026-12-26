@@ -19,7 +19,7 @@ CHOICE_FILE = FOLDER / "last_choice.yaml"   # what the menu used last
 MY_LAP = FOLDER / "my_lap.yaml"             # speed "mine": the team's own numbers
 SPEEDS = ("conservative", "safe", "fast", "ultra", "mine")
 VIEWS = ("board", "middle", "camera")
-LAPS = ("P1", "P2")           # versions of the lap controller, profiles/lap_versions.yaml
+LAPS = ("P1", "P2", "P3")           # versions of the lap controller, profiles/lap_versions.yaml
 
 
 def read(path: Path) -> Dict[str, Any]:

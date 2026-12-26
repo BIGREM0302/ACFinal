@@ -1195,7 +1195,7 @@ def main() -> None:
             "battery_start": rows[0]["bat"], "battery_end": rows[-1]["bat"], "touchdown_s": round(touchdown_s, 2) if math.isfinite(touchdown_s) else None,
             "awake_s": None if mission.pc.t_awake is None else round(mission.pc.t_awake - t_start, 3), "camera": scene.cam.to_dict(),
             "launch": {v: scene.launch_x if v == scene.view else scene.launch_on_line(v) for v in ("board", "camera")}, "launch_floor_cm": scene.launch_x,
-            "line_cm": np.round(scene.line, 3).tolist(), "models": {a: dict(vars(mission.models[a])) for a in "xz"}, "gains": mission.loop_gains,
+            "line_cm": np.round(scene.line, 3).tolist(), "white_cm": np.round(scene.white, 2).tolist(), "models": {a: dict(vars(mission.models[a])) for a in "xz"}, "gains": mission.loop_gains,
             "step_test": cfg.get("step_test"), "landed": getattr(driver, "landed", None), "flown_again_cm": mission.pc.extra_cm,
             "takeoff_reply": getattr(driver, "takeoff_reply", None),
         }

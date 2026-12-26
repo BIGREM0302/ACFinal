@@ -1,10 +1,10 @@
-# 圓形、方形的控制器版本（選單按 C 切換）。P1 = 12/26 下午實飛的版本，內容是空的：完全照 config.yaml。
+# 圓形、方形的控制器版本（選單按 C 切換）。P1 的內容是空的：完全照 config.yaml。實飛過的 P1、P2 不要改，要調就改 P3 或加新版本。
 P1:
   label: "P1"
   note: "★ 12/25、12/26 實飛的版本，成績最穩定。先用它"
 P2:
-  label: "P2 待試飛"
-  note: "離板控制重做：機身寬度量距離、補償前後反應慢 1 秒，往板子也能用力推。圓形改從右側切入"
+  label: "P2"
+  note: "12/26 17 點實飛的版本：離板距離比 P1 穩，但前後會來回擺。圓形從右側切入"
   geometry:
     height_from_line: true    # 鏡頭高度由方形白線的透視算出；圓形沿用最近一次方形算出的高度
     join_height_circle_cm: 134.0   # 圓形從最右側往上切入，起飛點 75 cm，和方形相同
@@ -27,3 +27,34 @@ P2:
       slew_rc_s: 120.0
       span_noise_cm: 9.0
       drift_noise: 2.0          # 漂移估計的反應；用 40 趟實飛回放選的，太大會追著雜訊跑
+P3:
+  label: "P3 待試飛"
+  note: "P2 的修正版：前後延遲改用實飛重新量的 0.68 秒，方形飛直角、不再切圓角"
+  vision_track:
+    corner_smooth_cm: 0.0     # 計分對的是直角白線，參考軌跡也不要切角
+  geometry:
+    height_from_line: true
+    join_height_circle_cm: 134.0
+  controller:
+    gap_law: model
+    gap_loop:                 # 12/26 的 20 趟回放 + 兩種模擬環境選出來的
+      gain: 1.7
+      deadzone_rc: 3.5
+      lag_s: 0.2
+      delay_s: 0.68           # 指令到開始動的延遲；P2 猜 0.45，所以會來回擺
+      push_right: -0.13
+      suction_cm_s: 5.0
+      pull_max_cm_s: 38.0
+      corner_cm_s: 8.0        # 轉進底邊時先往外讓
+      drift_cm_s: -6.0
+      kp: 1.0                 # 每差 1 cm 要求的速度 (cm/s)
+      wn: 1.5                 # kp 有值時不使用
+      zeta: 0.9
+      max_speed_cm_s: 24.0
+      near_cm: 45.0
+      max_speed_near_cm_s: 34.0
+      max_rc: 30              # 往板子
+      max_rc_away: 45         # 離開板子
+      slew_rc_s: 120.0
+      span_noise_cm: 9.0
+      drift_noise: 5.0

@@ -91,8 +91,11 @@ class GapLoop:
         self.push, self.suction = float(q["push_right"]), float(q["suction_cm_s"])
         self.corner = float(q.get("corner_cm_s", 0.0))   # known push to the board when the way to the right along the floor begins
         self.wn, self.zeta = float(q["wn"]), float(q["zeta"])
+        self.kp = float(q.get("kp", 0.0))          # P3: speed demanded per cm of error, no speed feedback (the lag is short, the delay long)
         self.v_max, self.v_near, self.near = float(q["max_speed_cm_s"]), float(q["max_speed_near_cm_s"]), float(q["near_cm"])
         self.u_max, self.slew = float(q["max_rc"]), float(q["slew_rc_s"])
+        self.u_away = float(q.get("max_rc_away", self.u_max))
+        self.pull_max = float(q.get("pull_max_cm_s", 999.0))
         self.r_span, self.q_drift = float(q["span_noise_cm"]), float(q["drift_noise"])
         self.drift0 = float(q["drift_cm_s"])
         self.reset()
@@ -123,7 +126,7 @@ class GapLoop:
         return 0.0
 
     def _pull(self, gap: float) -> float:
-        return -self.suction * (65.0 / max(12.0, gap) - 1.0)
+        return -min(self.pull_max, self.suction * (65.0 / max(12.0, gap) - 1.0))
 
     def _run(self, x: np.ndarray, t0: float, t1: float, vx: float) -> np.ndarray:
         g, v, d = float(x[0]), float(x[1]), float(x[2])
@@ -191,11 +194,11 @@ class GapLoop:
         """Pitch command, + = towards the board. vx_ahead: planned speed to the right when this command takes effect."""
         self.vx = vx_now
         g, v, d, _ = self._run(self.x, self.t, self.t + self.delay, 0.5 * (vx_now + vx_ahead))
-        k1, k2 = self.wn**2 * self.lag, 2.0 * self.zeta * self.wn * self.lag - 1.0
+        k1, k2 = (self.kp, 0.0) if self.kp > 0.0 else (self.wn**2 * self.lag, 2.0 * self.zeta * self.wn * self.lag - 1.0)
         away = self.v_near if g < self.near else self.v_max
         want = max(-self.v_max, min(away, k1 / (1.0 + k2) * (self.ref - g)))      # + = away from the board
         w = (1.0 + k2) * want - k2 * v - d - self.push * vx_ahead - self._pull(g) + (self.corner if corner_ahead else 0.0)
         u = -(w / self.k + self.dz * math.tanh(w / 3.0))
-        u = max(-self.u_max, min(self.u_max, u))
+        u = max(-self.u_away, min(self.u_max, u))
         self.u += max(-self.slew * dt, min(self.slew * dt, u - self.u))
         return self.u

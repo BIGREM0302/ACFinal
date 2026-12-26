@@ -89,19 +89,22 @@ def draw(hud: np.ndarray, r: Optional[Dict[str, Any]], info: Dict[str, Any]) -> 
     return cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
 
 
-def on_board(hud: np.ndarray, cam: Any, x: np.ndarray, y: np.ndarray, lap: Dict[str, Any]) -> np.ndarray:
+def on_board(hud: np.ndarray, cam: Any, x: np.ndarray, y: np.ndarray, lap: Dict[str, Any],
+             white: Optional[np.ndarray] = None) -> np.ndarray:
     """The scored path on the board (green). The red path is where the camera sees the drone, 65 cm in front of the board."""
     p = np.column_stack([x, y])
     p = p[np.isfinite(p).all(1)][lap["i0"]:lap["i1"] + 1]        # i0, i1 count the pictures in which the drone was seen
     out = hud.copy()
+    if white is not None:
+        cv2.polylines(out, [np.round(cam.to_picture(white)).astype(np.int32).reshape(-1, 1, 2)], True, (255, 255, 0), 2, cv2.LINE_AA)
     if len(p) > 1:
         cv2.polylines(out, [np.round(cam.to_picture(p)).astype(np.int32).reshape(-1, 1, 2)], False, (80, 230, 80), 2, cv2.LINE_AA)
     im = Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
     d = ImageDraw.Draw(im)
     h = out.shape[0]
-    d.rectangle((0, h - 30, 470, h), fill=BACK)
+    d.rectangle((0, h - 30, 560, h), fill=BACK)
     at = 10
-    for text, colour in (("綠：投影到板子（計分）", (80, 230, 80)), ("青：白線", (0, 255, 255)), ("紅：鏡頭看到的飛機", (255, 90, 90))):
+    for text, colour in (("綠：投影到板子（計分）", (80, 230, 80)), ("青：白線（計分標準）", (0, 255, 255)), ("紅：鏡頭看到的飛機", (255, 90, 90))):
         d.text((at, h - 15), text, font=_font(15, True), fill=colour, anchor="lm")
         at += int(d.textlength(text, font=_font(15, True))) + 18
     return cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
@@ -137,5 +140,5 @@ def after_flight(window: str, hud: np.ndarray, run: Path, records: List[Dict[str
     gap = span or gap
     away = float(np.sqrt(np.mean((np.array(gap) - 65.0) ** 2))) if gap else None
     if r is not None and r["view"] != "camera" and r.get("exact") and scene is not None:
-        hud = on_board(hud, scene.cam, *r["path"], r["board"])
+        hud = on_board(hud, scene.cam, *r["path"], r["board"], scene.white)
     show(window, draw(hud, r, {**info, "gap_cm": float(np.mean(gap)) if gap else None, "gap_off_cm": away, "panel_px": panel_px}))

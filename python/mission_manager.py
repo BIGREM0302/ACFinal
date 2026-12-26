@@ -547,7 +547,8 @@ class MissionManager:
             b = int(round(u_x_cmd))
         else:
             a = int(round(u_x_cmd))
-            b = int(round(max(-30.0, min(30.0, hold_pitch + u_y_cmd))))
+            most = 30.0 if self.gap_loop is None else max(30.0, self.gap_loop.u_away)
+            b = int(round(max(-most, min(30.0, hold_pitch + u_y_cmd))))
         c = int(round(u_z_cmd))
         d = hold_yaw
         return a, b, c, d
