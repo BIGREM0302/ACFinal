@@ -119,6 +119,52 @@ def critical_gain(m: AxisModel, ki_ratio: float = 0.0, kd_ratio: float = 0.0) ->
     return lo
 
 
+def program_matrix(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict[str, Dict[str, float]], axis: str,
+                   k: float = 1.0, past: int = 8) -> np.ndarray:
+    """One control period of the running program as a matrix: drone (position, speed, acceleration), observer (4), integral, the
+    last commands. Every column is one step of the program's own code. k = thrust of the drone / thrust of the model."""
+    pc = controller(cfg, models, gains, True)
+    m, obs, g, i = (pc.mx, pc.ox, pc.gx, 0) if axis == "x" else (pc.mz, pc.oz, pc.gz, 1)
+    real = AxisObserver(m, 1.0, 1.0)
+    out = np.zeros((8 + past, 8 + past))
+    for c, x in enumerate(np.eye(8 + past)):
+        real.reset(-DT, *x[:3])
+        obs.reset(-DT, *x[3:7])
+        real.cmds, obs.cmds = (deque((-(j + 1) * DT, f * x[8 + j]) for j in reversed(range(past))) for f in (k, 1.0))
+        real.predict_to(0.0)
+        obs.predict_to(0.0)
+        obs.correct(real.p)
+        w, integ = pc._axis(m, g, obs, i, float(x[7]), DT, (0.0, 0.0, 0.0, 0.0))
+        out[:, c] = np.r_[real.p, real.v, real.a, obs.p, obs.v, obs.a, obs.d, integ, w, x[8:-1]]
+    return out
+
+
+def program_poles(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict[str, Dict[str, float]], axis: str, ks: Any) -> List[np.ndarray]:
+    """Closed-loop poles [1/s] of the running program (observer and prediction included) for every thrust factor in ks."""
+    a0 = program_matrix(cfg, models, gains, axis, 0.0)
+    a1 = program_matrix(cfg, models, gains, axis, 1.0) - a0          # the loop gain enters linearly
+    out = []
+    for k in np.atleast_1d(ks):
+        z = np.linalg.eigvals(a0 + k * a1).astype(complex)
+        out.append(np.log(z[np.abs(z) > 1e-4]) / DT)
+    return out
+
+
+def program_response(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict[str, Dict[str, float]], axis: str, w: np.ndarray) -> np.ndarray:
+    """L(jw) of the running program from its state matrix: 1 + L(z) = det(zI - A closed) / det(zI - A open). Same as program_loop, for any w."""
+    a0, a1 = (program_matrix(cfg, models, gains, axis, k) for k in (0.0, 1.0))
+    z = np.exp(1j * np.asarray(w, float) * DT)[:, None, None] * np.eye(len(a0))
+    return np.linalg.det(z - a1) / np.linalg.det(z - a0) - 1.0
+
+
+def turns(l: np.ndarray, integrators: int) -> float:
+    """Nyquist: clockwise turns of L(jw) around -1 for the whole contour, w from almost 0 to very large values. The poles in the
+    origin are passed on the right side, which closes the curve with `integrators` half circles at infinity."""
+    a = np.unwrap(np.angle(1.0 + l))
+    end = 2.0 * np.pi * np.round(a[-1] / (2.0 * np.pi))
+    return float(integrators / 2.0 - (end - a[0]) / np.pi)
+
+
 # -- time domain ---------------------------------------------------------------------------------------------------------
 def simulate_step(cfg: Dict[str, Any], models: Dict[str, AxisModel], gains: Dict[str, Dict[str, float]], axis: str, step: float, t_end: float,
                   test: Optional[Dict[str, Any]] = None, drift: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:

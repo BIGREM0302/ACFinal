@@ -125,14 +125,17 @@ powershell -ExecutionPolicy Bypass -File report_mode\to_h264.ps1 -In 完整路�
 | 投影片（12/27 版） | 圖檔 |
 | :--- | :--- |
 | 8 規格、11 死區、12 死區補償（A9）、13 識別、14 波德圖 | `specs`、`static`、`deadzone`、`identification`、`bode` |
-| 15 根軌跡、16 裕度、17 延遲（一圈）、18 延遲（步階，A8） | `root_locus`、`margins`、`delay`、`lag` |
-| 19～20 Kp、Kd，21 極點，22 擾動，23 斜坡，24 增益掃描，25 設計方法 | `a1`、`a2`、`kd_poles`、`a3`、`a4`、`gain_map`、`a7` |
-| 27 圓形、29 方形、31 對照實驗、32 誤差來源、33 離板迴路、34 速度 | `circle`、`square`、`ablation`、`error_parts`、`gap_delay`、`speed` |
-| 35、37 第三關，38 感測器偏差 | `third_path`、`third_versions`、`distance` |
-| 41、43～45 模擬與實飛對照 | `parity`、`compare_laps`、`gap`、`compare_third` |
-| 47～48 兩台無人機 | `robust`、`drones` |
-| 50 Q1、54 失去升力 | `trends`、`lost_lift` |
-| 26、28、36、42 影片 | 圓形、方形、第三關、模擬與實飛對照 |
+| 15 轉移函數 | 沒有圖檔，式子在第 6 節 |
+| 16 根軌跡（只調 Kp）、17 根軌跡（四種控制器）、18 裕度（波德圖）、19 Nyquist 圖 | `root_locus`、`root_locus_pid`、`margins`、`nyquist` |
+| 20 延遲（一圈）、21 延遲（步階，A8） | `delay`、`lag` |
+| 22～23 Kp、Kd，24 極點，25 擾動，26 斜坡，27 增益掃描，28 設計方法 | `a1`、`a2`、`kd_poles`、`a3`、`a4`、`gain_map`、`a7` |
+| 30 圓形、32 方形、34 對照實驗、35 誤差來源、36 離板迴路、37 速度 | `circle`、`square`、`ablation`、`error_parts`、`gap_delay`、`speed` |
+| 38、40 第三關，41 感測器偏差 | `third_path`、`third_versions`、`distance` |
+| 44、46～48 模擬與實飛對照 | `parity`、`compare_laps`、`gap`、`compare_third` |
+| 50～51 兩台無人機 | `robust`、`drones` |
+| 53 Q1、57 失去升力 | `trends`、`lost_lift` |
+| 71 垂直方向的根軌跡、波德圖、Nyquist 圖 | `vertical` |
+| 29、31、39、45 影片 | 圓形、方形、第三關、模擬與實飛對照 |
 
 ## 5. 現場才拿得到的
 
@@ -151,6 +154,18 @@ powershell -ExecutionPolicy Bypass -File report_mode\to_h264.ps1 -In 完整路�
 | A3 PD 的擾動誤差 | 7.2 cm | 4.8 cm |
 | A4 PD 的斜坡誤差 | 9.0 cm | 5.8 cm |
 | 正式設計的相位裕度、增益裕度 | 53°、5.1 dB | 54°、8.8 dB |
+| 用弦波實測點算的相位裕度 | 約 50° | 約 47° |
+
+轉移函數（位置 ÷ 搖桿指令，正式設計的增益）：
+
+| | 水平 X | 垂直 Z |
+| :--- | :--- | :--- |
+| 受控體 G(s) | 15.6 e^(−0.14s) ÷ [s(s² + 5.28s + 8.41)] | 25.6 e^(−0.04s) ÷ [s(s² + 10.2s + 27.0)] |
+| 控制器 C(s) | (1.47s² + 1.91s + 0.11) ÷ s | (1.02s² + 3.14s + 0.30) ÷ s |
+| 開迴路 L(s) = C·G | (23.0s² + 29.9s + 1.72) e^(−0.14s) ÷ [s²(s² + 5.28s + 8.41)] | (26.1s² + 80.2s + 7.67) e^(−0.04s) ÷ [s²(s² + 10.2s + 27.0)] |
+| 閉迴路分母（延遲補償後） | s⁴ + 5.28s³ + 31.4s² + 29.9s + 1.72 | s⁴ + 10.2s³ + 53.1s² + 80.2s + 7.67 |
+
+Nyquist 判別法 Z = N + P：開迴路沒有右半平面的極點（P = 0），正式設計不繞 −1（N = 0），所以穩定。只用 P 時，水平 Kp 2.0 會繞兩圈，不穩定。
 
 A1 的實測與模型：
 

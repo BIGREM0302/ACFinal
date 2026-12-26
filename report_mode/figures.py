@@ -283,15 +283,75 @@ def fig_bode() -> None:
 SPEC = {"Mp": 10.0, "tr": 2.0, "ts": 4.5, "PM": 45.0}
 
 
-def branches(m: AxisModel, gains: np.ndarray, delay: Optional[float]) -> np.ndarray:
-    """Poles of the P loop for growing gain, one column per branch (each pole is followed to the nearest one)."""
+def follow(sets: Sequence[np.ndarray]) -> np.ndarray:
+    """Poles for growing gain, one column per branch (each pole is followed to the nearest one)."""
     from scipy.optimize import linear_sum_assignment
 
-    out = [ct.closed_loop_poles(m, gains[0], 0, 0, delay)]
-    for k in gains[1:]:
-        p = ct.closed_loop_poles(m, k, 0, 0, delay)
+    out = [sets[0]]
+    for p in sets[1:]:
         out.append(p[linear_sum_assignment(np.abs(out[-1][:, None] - p[None, :]))[1]])
     return np.array(out)
+
+
+def branches(m: AxisModel, gains: np.ndarray, delay: Optional[float]) -> np.ndarray:
+    """Branches of the P loop."""
+    return follow([ct.closed_loop_poles(m, k, 0, 0, delay) for k in gains])
+
+
+def used_gains() -> Dict[str, Dict[str, float]]:
+    return {k: config()["controller"]["predictive"][k] for k in "xz"}
+
+
+def four_loops(axis: str = "x") -> List[Dict[str, Any]]:
+    """The controllers that root locus, Bode and Nyquist compare: name, gains, L(jw), and whether the program (with prediction) makes it."""
+    m, g = models()[axis], used_gains()
+    f = g[axis]
+    out = [] if axis == "z" else [dict(name="P：Kp 0.9", kp=0.9, ki=0.0, kd=0.0, color="#8a9099", ls="-"), dict(name="PID：Kp 0.9", kp=0.9, ki=0.15, kd=0.5, color="#6a4ce2", ls="-")]
+    out += [dict(name=f"PID：Kp {f['kp']:.1f}，沒有延遲補償", kp=f["kp"], ki=f["ki"], kd=f["kd"], color=MODEL, ls=(0, (3, 1.6))),
+            dict(name=f"PID：Kp {f['kp']:.1f}，有延遲補償", kp=f["kp"], ki=f["ki"], kd=f["kd"], color=MODEL, ls="-", program=True)]
+    for q in out:
+        q["w"], q["l"] = W, ct.program_response(config(), models(), g, axis, W) if q.get("program") else ct.pid_loop(m, q["kp"], q["ki"], q["kd"], W)
+        q["margin"] = ct.margins(q["w"], q["l"])
+    return out
+
+
+def poles_of(q: Dict[str, Any], axis: str, ks: Any) -> List[np.ndarray]:
+    """Closed-loop poles of one of these loops when its gain is multiplied by k."""
+    if q.get("program"):
+        return [p[np.argsort(np.abs(p))][:9] for p in ct.program_poles(config(), models(), used_gains(), axis, ks)]
+    return [ct.closed_loop_poles(models()[axis], k * q["kp"], k * q["ki"], k * q["kd"]) for k in np.atleast_1d(ks)]
+
+
+def limit_of(q: Dict[str, Any], axis: str) -> Tuple[float, float]:
+    """Gain factor at which the loop starts to oscillate, and the frequency."""
+    lo, hi = 0.5, 12.0
+    for _ in range(40):
+        c = 0.5 * (lo + hi)
+        lo, hi = (c, hi) if poles_of(q, axis, c)[0].real.max() < 0 else (lo, c)
+    p = poles_of(q, axis, lo)[0]
+    return lo, float(abs(p[np.argmax(p.real)].imag))
+
+
+def slowest_pair(p: np.ndarray) -> complex:
+    """The complex pole that decays most slowly."""
+    c = p[p.imag > 0.3]
+    return complex(c[np.argmax(c.real)])
+
+
+def measured_loop(axis: str) -> Dict[str, Any]:
+    """L(jw) of the final controller with the drone as measured: controller of the program times G(jw) of the sine flights (A5, A6)."""
+    q = four_loops(axis)[-1]
+    rows = sorted((r for r in results()["hover"] if r["exp"] == {"x": "A5", "z": "A6"}[axis]), key=lambda r: r["w"])
+    w, g = np.array([r["w"] for r in rows]), np.array([r["G"][0] * np.exp(1j * math.radians(r["G"][1])) for r in rows])
+    c = np.log(q["l"] / ct.plant(models()[axis], q["w"]))
+    at = lambda f: np.interp(np.log(w), np.log(q["w"]), f)
+    l = np.exp(at(c.real) + 1j * at(np.unwrap(c.imag))) * g
+    f = np.geomspace(w[0], w[-1], 4000)
+    mag, ph = np.interp(np.log(f), np.log(w), np.log(np.abs(l))), np.interp(np.log(f), np.log(w), np.unwrap(np.angle(l)))
+    n = np.flatnonzero((mag[:-1] > 0) & (mag[1:] <= 0))[-1]
+    k = np.flatnonzero((ph[:-1] > -math.pi) & (ph[1:] <= -math.pi))
+    return {"w": w, "l": l, "wc": float(f[n]), "PM": float(180 + np.degrees(ph[n])), "GM": float(-20 * mag[k[0]] / math.log(10)) if len(k) else nan,
+            "last": (float(np.abs(l[-1])), float(np.degrees(np.angle(l[-1])))), "distance": float(np.abs(1 + l).min())}
 
 
 def fig_root_locus() -> None:
@@ -365,6 +425,148 @@ def fig_margins() -> None:
     fig.tight_layout(h_pad=0.5, rect=(0, 0, 1, 0.88))
     fig.legend(*a.get_legend_handles_labels(), loc="upper center", ncol=2, fontsize=13, columnspacing=1.6, labelspacing=0.3, bbox_to_anchor=(0.53, 1.0))
     save(fig, "margins")
+
+
+def locus_panel(ax: Any, q: Dict[str, Any], axis: str, xlim: Tuple[float, float], ylim: float) -> Dict[str, Any]:
+    """Complete root locus of one loop: open-loop poles and zeros, branches, limit of stability, poles with the gain that is used."""
+    ks = np.r_[1e-6, np.geomspace(1e-3, 60.0, 1500)]
+    p = follow(poles_of(q, axis, ks))
+    ax.axvspan(0, xlim[1], color="#fbe9ea", lw=0)
+    ax.axvline(0, color=INK, lw=1.2)
+    ax.axhline(0, color=MUTED, lw=0.8)
+    for n in range(p.shape[1]):
+        ax.plot(p[:, n].real, p[:, n].imag, color=MODEL, lw=2.6, zorder=3)
+    inside = lambda v: v[(v.real > xlim[0]) & (v.real < xlim[1]) & (np.abs(v.imag) < ylim)]
+    start = inside(poles_of(q, axis, 1e-6)[0])
+    ax.plot(start.real, start.imag, "x", ms=10, mew=2.4, color=INK, zorder=6)
+    if q["ki"]:
+        ax.annotate("×2", (0, 0), (5, 9), textcoords="offset points", fontsize=11.5, color=INK, path_effects=HALO, zorder=9)
+    zeros = inside(poles_of(q, axis, 1e7)[0]) if q.get("program") else (np.roots([q["kd"], q["kp"], q["ki"]]) if q["ki"] else np.array([]))
+    ax.plot(np.real(zeros), np.imag(zeros), "o", ms=9, mfc="white", mec=INK, mew=2.0, zorder=5)
+    here = inside(poles_of(q, axis, 1.0)[0])
+    ax.plot(here.real, here.imag, "D", ms=9, color=MODEL, mec="white", mew=1.3, zorder=7)
+    pair, (k, w) = slowest_pair(here), limit_of(q, axis)
+    ax.plot([0, 0], [w, -w], "X", ms=12, color=TRACK, mec="white", mew=1.1, zorder=8)
+    ax.set(xlim=xlim, ylim=(-ylim, ylim), xlabel="實部（1/s）")
+    return {"pair": pair, "zeta": -pair.real / abs(pair), "k": k, "w": w, "zeros": zeros}
+
+
+LOCUS_MARKS = [("x", dict(ms=10, mew=2.4, color=INK), "開迴路極點"), ("o", dict(ms=9, mfc="white", mec=INK, mew=2.0), "零點"),
+               ("D", dict(ms=9, color=MODEL), "實際增益的閉迴路極點"), ("X", dict(ms=12, color=TRACK, mec="white"), "穩定界線（rad/s）")]
+
+
+def fig_root_locus_pid() -> None:
+    """四種水平控制器的完整根軌跡：開迴路極點、零點、穩定界線與實際增益的閉迴路極點"""
+    fig, axs = plt.subplots(1, 4, figsize=(12.1, 4.75), sharey=True)
+    for ax, q in zip(axs, four_loops()):
+        r = locus_panel(ax, q, "x", (-5.2, 2.4), 7.2)
+        name = q["name"].replace("沒有延遲補償", "無補償").replace("有延遲補償", "有補償")
+        ax.set_title(f"{name}\n臨界 Kp {r['k'] * q['kp']:.2f}（{r['k']:.1f} 倍）", fontsize=14, linespacing=1.35)
+        ax.annotate(f"ζ = {r['zeta']:.2f}", (r["pair"].real, r["pair"].imag), (-9, 8), textcoords="offset points", ha="right", fontsize=14, fontweight="bold", path_effects=HALO, zorder=9)
+        ax.annotate(f"{r['w']:.1f}", (0, r["w"]), (11, 0), textcoords="offset points", va="center", fontsize=13, color=TRACK, fontweight="bold", path_effects=HALO, zorder=9)
+    axs[0].set_ylabel("虛部（rad/s）")
+    fig.tight_layout(rect=(0, 0.075, 1, 1), w_pad=1.0)
+    h = [plt.Line2D([], [], color=MODEL, lw=2.6)] + [plt.Line2D([], [], ls="", marker=k, **o) for k, o, _ in LOCUS_MARKS]
+    fig.legend(h, ["根軌跡（Kp : Ki : Kd 比例固定）"] + [n for _, _, n in LOCUS_MARKS], loc="lower center", ncol=5, fontsize=13, columnspacing=1.5, handletextpad=0.5)
+    save(fig, "root_locus_pid")
+
+
+def nyquist_panel(ax: Any, loops: List[Dict[str, Any]], axis: str, x: Tuple[float, float], y: Tuple[float, float]) -> None:
+    """L(jw) of these loops around -1, with the unit circle and the points of the sine flights for the last loop."""
+    a = np.linspace(0, 2 * np.pi, 400)
+    ax.plot(np.cos(a), np.sin(a), color=MUTED, lw=1.2, ls=(0, (4, 3)), zorder=1)
+    ax.axhline(0, color=MUTED, lw=0.8)
+    ax.axvline(0, color=MUTED, lw=0.8)
+    for q in loops:
+        f = np.geomspace(max(q["w"][0], 0.25), min(q["w"][-1], 40.0), 3000)
+        c = np.log(q["l"])
+        l = np.exp(np.interp(np.log(f), np.log(q["w"]), c.real) + 1j * np.interp(np.log(f), np.log(q["w"]), np.unwrap(c.imag)))
+        ax.plot(l.real, l.imag, color=q["color"], ls=q["ls"], lw=2.6, zorder=3, label=q["name"])
+    r = measured_loop(axis)
+    ax.plot(r["l"].real, r["l"].imag, "o", ms=10, color=MEAS, mec="white", mew=1.2, zorder=6, label="實測的 G(jω) × 控制器")
+    ax.plot(-1, 0, "P", ms=14, color=TRACK, mec="white", mew=1.2, zorder=9)
+    ax.annotate("−1", (-1, 0), (-4, 9), textcoords="offset points", ha="right", fontsize=15, fontweight="bold", color=TRACK, path_effects=HALO, zorder=9)
+    ax.set(xlim=x, ylim=y, xlabel="實部", ylabel="虛部")
+    ax.set_aspect("equal")
+
+
+def fig_nyquist() -> None:
+    """Nyquist 圖：最後的設計離 −1 多遠，以及 Kp 超過臨界值時怎麼繞 −1"""
+    fig, (a, b) = plt.subplots(1, 2, figsize=(8.6, 5.1))
+    loops = four_loops()
+    nyquist_panel(a, [loops[0], *loops[2:]], "x", (-1.75, 0.75), (-1.75, 0.75))
+    for q, off, ha in ((loops[2], (-10, -6), "right"), (loops[3], (-12, -12), "right")):
+        z = np.exp(1j * math.radians(q["margin"]["pm"] - 180))
+        a.plot([0, z.real], [0, z.imag], color=q["color"], lw=1.4, ls=(0, (2, 2)), zorder=2)
+        a.annotate(f"{q['margin']['pm']:.0f}°", (z.real, z.imag), off, textcoords="offset points", ha=ha, fontsize=15, fontweight="bold", color=q["color"], path_effects=HALO, zorder=9)
+    a.set_title("都沒有繞 −1，但距離不同")
+    # the complete contour of the P loop, closed by the half circle at infinity that the integrator makes
+    w, top = np.geomspace(0.02, 60, 6000), 2.95
+    arrow = lambda p, q, color: b.annotate("", q, p, arrowprops={"arrowstyle": "-|>", "color": color, "lw": 2.0, "mutation_scale": 19}, zorder=5)
+    ends = []
+    for kp, color, zone in ((0.9, "#8a9099", 3), (2.0, TRACK, 4)):
+        l = ct.pid_loop(models()["x"], kp, 0, 0, w)
+        k = np.abs(l.imag) < top
+        for s in (1, -1):
+            b.plot(l.real[k], s * l.imag[k], color=color, lw=2.6, zorder=zone)
+        ends.append(float(l.real[k][0]))
+        n = int(np.argmin(np.abs(l.imag + 1.75)))
+        for s in (1, -1):                                             # direction of growing frequency
+            arrow((l.real[n - 25 * s], s * l.imag[n - 25 * s]), (l.real[n + 25 * s], s * l.imag[n + 25 * s]), color)
+        b.annotate(f"Kp {kp:.1f}", (l.real[n], -1.75), (-9 if kp > 1 else 9, 0), textcoords="offset points", ha="right" if kp > 1 else "left", va="center",
+                   fontsize=14, fontweight="bold", color=color, path_effects=HALO, zorder=9)
+    phi, c, r = np.linspace(np.pi / 2, -np.pi / 2, 200), ends[0], 2.55 - ends[0]
+    b.plot(np.r_[ends[1], c + r * np.cos(phi), ends[1]], np.r_[top, top * np.sin(phi), -top], color=INK, lw=1.5, ls=(0, (3, 2)), zorder=2)
+    arrow((c + r * math.cos(0.06), top * math.sin(0.06)), (c + r * math.cos(-0.06), top * math.sin(-0.06)), INK)
+    b.text(2.35, 0.32, "ω 經過 0：\n無限大的半圓", ha="right", fontsize=12, color=INK, linespacing=1.25, path_effects=HALO)
+    b.axhline(0, color=MUTED, lw=0.8)
+    b.axvline(0, color=MUTED, lw=0.8)
+    b.plot(-1, 0, "P", ms=14, color=TRACK, mec="white", mew=1.2, zorder=9)
+    b.set(xlim=(-3.55, 2.85), ylim=(-3.2, 3.2), xticks=(-3, -2, -1, 0, 1, 2), xlabel="實部", title="只用 P：Kp 2.0 繞 −1 兩圈")
+    b.set_aspect("equal")
+    fig.tight_layout(rect=(0, 0.13, 1, 1), w_pad=1.4)
+    h, n = a.get_legend_handles_labels()
+    fig.legend(h, n, loc="lower center", ncol=2, fontsize=12.5, columnspacing=1.4, handletextpad=0.6, labelspacing=0.3)
+    save(fig, "nyquist")
+
+
+def fig_vertical() -> None:
+    """垂直方向的根軌跡、Bode 圖與 Nyquist 圖"""
+    loops = four_loops("z")
+    fig = plt.figure(figsize=(12.1, 4.9))
+    grid = fig.add_gridspec(2, 3, width_ratios=(1, 1.25, 1.12), height_ratios=(1, 1.2), left=0.052, right=0.995, top=0.925, bottom=0.275, wspace=0.25, hspace=0.12)
+    a, b, c, d = fig.add_subplot(grid[:, 0]), fig.add_subplot(grid[0, 1]), fig.add_subplot(grid[1, 1]), fig.add_subplot(grid[:, 2])
+    r = locus_panel(a, loops[-1], "z", (-7.0, 2.6), 9.6)
+    a.annotate(f"ζ = {r['zeta']:.2f}", (r["pair"].real, r["pair"].imag), (-9, 8), textcoords="offset points", ha="right", fontsize=14, fontweight="bold", path_effects=HALO, zorder=9)
+    a.annotate(f"{r['w']:.1f}", (0, r["w"]), (10, 0), textcoords="offset points", va="center", fontsize=13, color=TRACK, fontweight="bold", path_effects=HALO, zorder=9)
+    a.set(yticks=(-8, -4, 0, 4, 8), title=f"根軌跡：增益 {r['k']:.1f} 倍才不穩定")
+    a.set_ylabel("虛部（rad/s）", labelpad=2)
+    m = measured_loop("z")
+    for q in loops:
+        v = q["margin"]
+        b.plot(v["f"], v["mag"], color=q["color"], ls=q["ls"], label=q["name"])
+        c.plot(v["f"], v["ph"], color=q["color"], ls=q["ls"])
+        c.plot([v["wc"]] * 2, [-180, v["pm"] - 180], color=q["color"], lw=1.5)
+        c.plot(v["wc"], v["pm"] - 180, "o", ms=8, color=q["color"], mec="white", mew=1.1, zorder=5)
+    ph = np.degrees(np.unwrap(np.angle(m["l"])))
+    b.plot(m["w"], 20 * np.log10(np.abs(m["l"])), "o", ms=9, color=MEAS, mec="white", mew=1.2, zorder=6)
+    c.plot(m["w"], ph - 360 * round((ph[0] + 110) / 360), "o", ms=9, color=MEAS, mec="white", mew=1.2, zorder=6)
+    b.axhline(0, color=INK, lw=1.2, ls=(0, (4, 3)))
+    c.axhline(-180, color=INK, lw=1.2, ls=(0, (4, 3)))
+    b.set(xscale="log", xlim=(0.4, 16), ylim=(-26, 24), yticks=(-20, 0, 20), title="Bode 圖")
+    b.set_ylabel("|L|（dB）", labelpad=1)
+    b.tick_params(labelbottom=False)
+    c.set(xscale="log", xlim=(0.4, 16), ylim=(-262, -84), yticks=(-225, -180, -135, -90), xlabel="頻率 ω（rad/s）", xticks=(0.5, 1, 2, 5, 10))
+    c.set_ylabel("相位（°）", labelpad=1)
+    c.set_xticklabels(("0.5", "1", "2", "5", "10"))
+    for ax in (b, c):
+        ax.minorticks_off()
+    nyquist_panel(d, loops, "z", (-1.75, 0.75), (-1.75, 0.75))
+    d.set_title("Nyquist 圖")
+    h, n = d.get_legend_handles_labels()
+    k = [plt.Line2D([], [], ls="", marker=q, **o) for q, o, _ in LOCUS_MARKS]
+    fig.legend(k + h, [q for _, _, q in LOCUS_MARKS] + n, loc="lower center", ncol=4, fontsize=12.5, columnspacing=1.4, handletextpad=0.5, labelspacing=0.3)
+    save(fig, "vertical")
 
 
 def fig_delay() -> None:
